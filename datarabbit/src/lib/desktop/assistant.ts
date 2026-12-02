@@ -22,7 +22,9 @@ import type {
   DesktopParamValue,
   DesktopWindowState,
   DataPayload,
+  RowInspectorPayload,
 } from "./types"
+import { boundedSelectedCells, type CalliopeToolRow, type SelectedCellSnapshot } from "./calliope-turn"
 import type { SchemaSnapshot } from "@/lib/db/types"
 import {
   buildDesktopRuntimeGraph,
@@ -219,6 +221,8 @@ export interface AssistantMessage {
   agentRunId?: string | null
   commands?: AssistantCommand[]
   report?: AssistantApplyResult[]
+  /** Live Calliope tool rows. Classic turns keep using TurnToolEvent strips. */
+  tools?: CalliopeToolRow[]
   error?: boolean
 }
 
@@ -272,6 +276,7 @@ export function buildAssistantDesktopContext(
   applyReport: AssistantApplyResult[] | null,
   executionObservations: Record<string, AssistantBlockExecutionObservation> = {},
   focusedWindowId: string | null = null,
+  selectedCells: SelectedCellSnapshot[] | null = null,
 ): Record<string, unknown> {
   // Resolved SQL (post reactive-rewrite) is what actually executes; raw
   // payload.sql may contain block./param. refs. Compile defensively — a broken
@@ -338,6 +343,7 @@ export function buildAssistantDesktopContext(
     : ""
   const personaOut = [persona, speakable, selfCheck].filter(Boolean).join("\n\n")
   const themeTokens = readThemeTokens()
+  const selected = selectedCellsFrom(windows, selectedCells)
   return {
     schema_version: "rvbbit.desktop_context.v1",
     ...(personaOut ? { persona: personaOut } : {}),
@@ -366,7 +372,29 @@ export function buildAssistantDesktopContext(
     })),
     apply_report:
       applyReport?.map(({ attachment: _drop, ...rest }) => rest) ?? applyReport,
+    ...(selected.length ? { selected_cells: selected } : {}),
   }
+}
+
+/** Row inspectors are the desktop's current grid selection. An explicit
+ *  snapshot wins when a later grid publishes one. Values are clipped. */
+function selectedCellsFrom(
+  windows: DesktopWindowState[],
+  explicit: SelectedCellSnapshot[] | null,
+): SelectedCellSnapshot[] {
+  if (explicit) return boundedSelectedCells(explicit)
+  const derived = windows
+    .filter((window) => window.kind === "row-inspector")
+    .map((window) => {
+      const payload = window.payload as RowInspectorPayload | undefined
+      return {
+        source: payload?.sourceTitle || window.title || "grid",
+        row_index: payload?.rowIndex ?? null,
+        column: payload?.selectedColumn ?? null,
+        row: payload?.row ?? {},
+      }
+    })
+  return boundedSelectedCells(derived)
 }
 
 // ── Turn transport ──────────────────────────────────────────────────────

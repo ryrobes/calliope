@@ -9,7 +9,8 @@
  *
  * The heavy lifting lives elsewhere: context serialization + turn transport in
  * lib/desktop/assistant.ts, command application in the shell
- * (applyAssistantCommands), the brain in rvbbit.desktop_assistant_turn.
+ * (applyAssistantCommands). Callie talks to the Calliope session API;
+ * Desktop (classic) still uses rvbbit.desktop_assistant_turn.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
@@ -41,6 +42,25 @@ import {
   type AssistantMessage,
   type TurnToolEvent,
 } from "@/lib/desktop/assistant"
+import {
+  createCalliopeSession,
+  getCalliopeSession,
+  listCalliopeSessions,
+  loadAppliedDesktopCalls,
+  loadAssistantChatMode,
+  loadCallieSessionId,
+  loadCallieTranscript,
+  messagesFromTurns,
+  rememberAppliedDesktopCall,
+  saveAssistantChatMode,
+  saveCallieSessionId,
+  saveCallieTranscript,
+  stopCalliopeTurn,
+  streamCalliopeTurn,
+  type AssistantChatMode,
+  type CalliopeSessionSummary,
+} from "@/lib/desktop/calliope-session"
+import { assistantTextForDisplay } from "@/lib/desktop/calliope-turn"
 import { useAssistantIdentity } from "@/lib/desktop/assistant-identity"
 import type { AssistantBlockExecutionObservation } from "@/lib/desktop/assistant-execution"
 import type { ReactCodeMirrorRef } from "@uiw/react-codemirror"
@@ -80,6 +100,12 @@ interface AssistantWindowProps {
     commands: AssistantCommand[],
     options?: AssistantApplyOptions,
   ) => Promise<AssistantApplyResult[]>
+}
+
+function callieTranscriptIsPartial(messages: AssistantMessage[]): boolean {
+  if (!messages.length) return true
+  const last = messages[messages.length - 1]
+  return last.role !== "assistant" || !last.text.trim()
 }
 
 function commandChipLabel(cmd: AssistantCommand, report?: AssistantApplyResult): string {
@@ -454,6 +480,16 @@ export function AssistantWindow({
   const [voiceScripts, setVoiceScripts] = useState<Record<string, string>>({})
   const [hoveredOriginal, setHoveredOriginal] = useState<string | null>(null)
   const [hydrated, setHydrated] = useState(false)
+  const [mode, setMode] = useState<AssistantChatMode>(() => loadAssistantChatMode())
+  const [callieSessions, setCallieSessions] = useState<CalliopeSessionSummary[]>([])
+  const [callieSessionId, setCallieSessionId] = useState<string | null>(null)
+  const modeRef = useRef<AssistantChatMode>(mode)
+  const callieSessionRef = useRef<string | null>(null)
+  const appliedCallsRef = useRef<Set<string>>(new Set())
+  const turnAbortRef = useRef<AbortController | null>(null)
+  const clientTurnRef = useRef<string | null>(null)
+  const applyCommandsRef = useRef(applyCommands)
+  applyCommandsRef.current = applyCommands
 
   // ── Voice ──────────────────────────────────────────────────────────
   const [voice, setVoice] = useState<VoiceSettings>(() => loadVoiceSettings())
@@ -680,26 +716,140 @@ export function AssistantWindow({
   const messagesRef = useRef<AssistantMessage[]>([])
   messagesRef.current = messages
 
-  // One unbroken thread: show localStorage immediately, then reconcile the
-  // durable tail even when local is nonempty. Large HTML commands can exceed
-  // localStorage while still being safely present in homebase.
+  useEffect(() => {
+    modeRef.current = mode
+  }, [mode])
+  useEffect(() => {
+    callieSessionRef.current = callieSessionId
+  }, [callieSessionId])
+
+  // Classic keeps the homebase thread. Callie keeps one Calliope session per
+  // dock slot (the slot id is the seam a later multi-window dock will pass).
   useEffect(() => {
     let cancelled = false
-    const local = loadThreadLocal()
-    if (local.length > 0) {
-      setMessages(local)
-    }
-    void fetchThreadRemote().then((remote) => {
-      if (cancelled) return
-      setMessages((current) => {
-        const merged = mergeAssistantThreads(remote, current)
-        saveThreadLocal(merged)
-        return merged
+    const stored = loadAssistantChatMode()
+    setMode(stored)
+    modeRef.current = stored
+    appliedCallsRef.current = new Set(loadAppliedDesktopCalls())
+    if (stored === "classic") {
+      const local = loadThreadLocal()
+      if (local.length > 0) setMessages(local)
+      void fetchThreadRemote().then((remote) => {
+        if (cancelled) return
+        setMessages((current) => {
+          const merged = mergeAssistantThreads(remote, current)
+          saveThreadLocal(merged)
+          return merged
+        })
+        setHydrated(true)
       })
+      return () => {
+        cancelled = true
+      }
+    }
+    const savedId = loadCallieSessionId()
+    setCallieSessionId(savedId)
+    callieSessionRef.current = savedId
+    if (savedId) setMessages(loadCallieTranscript(savedId))
+    else setMessages([])
+    void listCalliopeSessions("datarabbit").then(async (sessions) => {
+      if (cancelled) return
+      setCallieSessions(sessions)
+      const current = savedId && sessions.some((session) => session.id === savedId)
+        ? savedId
+        : sessions[0]?.id ?? null
+      if (current !== savedId) {
+        setCallieSessionId(current)
+        callieSessionRef.current = current
+        if (current) saveCallieSessionId(current)
+      }
+      if (!current) {
+        setHydrated(true)
+        return
+      }
+      let transcript = loadCallieTranscript(current) as AssistantMessage[]
+      if (callieTranscriptIsPartial(transcript)) {
+        try {
+          const detail = await getCalliopeSession(current)
+          const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
+          if (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript)) {
+            transcript = serverTranscript
+          } else if (!transcript.length && serverTranscript.length) {
+            transcript = serverTranscript
+          }
+        } catch {
+          // The door may be offline. The local transcript still lets the user switch modes.
+        }
+      }
+      if (cancelled) return
+      setMessages(transcript)
+      saveCallieTranscript(current, transcript)
       setHydrated(true)
+      const summary = sessions.find((session) => session.id === current)
+      const clientTurnId = summary?.active_turn_client_id
+      if (clientTurnId && summary?.active_turn_id) {
+        let assistantId = transcript[transcript.length - 1]?.role === "assistant" && !transcript[transcript.length - 1].text.trim()
+          ? transcript[transcript.length - 1].id
+          : ""
+        if (!assistantId) {
+          const bubble = newAssistantMessage("assistant", "")
+          assistantId = bubble.id
+          setMessages((prev) => [...prev, bubble])
+        }
+        setBusy(true)
+        const controller = new AbortController()
+        turnAbortRef.current = controller
+        clientTurnRef.current = clientTurnId
+        try {
+          const result = await streamCalliopeTurn({
+            sessionId: current,
+            clientTurnId,
+            reattach: true,
+            signal: controller.signal,
+            onUpdate: (state) => {
+              if (cancelled) return
+              setMessages((prev) => prev.map((message) => message.id === assistantId
+                ? { ...message, text: state.text, tools: state.tools, error: Boolean(state.error) }
+                : message))
+              for (const batch of state.commandBatches) {
+                if (!batch.callId || appliedCallsRef.current.has(batch.callId)) continue
+                appliedCallsRef.current.add(batch.callId)
+                rememberAppliedDesktopCall(batch.callId)
+                void applyCommandsRef.current(batch.commands as AssistantCommand[]).then((report) => {
+                  setMessages((prev) => prev.map((message) => message.id === assistantId
+                    ? {
+                        ...message,
+                        commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
+                        report: [...(message.report ?? []), ...report],
+                      }
+                    : message))
+                })
+              }
+            },
+          })
+          if (!cancelled) {
+            setMessages((prev) => {
+              const next = prev.map((message) => message.id === assistantId
+                ? { ...message, text: result.text || message.text || result.error || "", error: Boolean(result.error) && !result.text, tools: result.tools }
+                : message)
+              saveCallieTranscript(current, next)
+              return next
+            })
+          }
+        } catch {
+          // A failed reattach leaves the server transcript in place. The next send starts a new turn.
+        } finally {
+          turnAbortRef.current = null
+          clientTurnRef.current = null
+          if (!cancelled) setBusy(false)
+        }
+      }
+    }).catch(() => {
+      if (!cancelled) setHydrated(true)
     })
     return () => {
       cancelled = true
+      turnAbortRef.current?.abort()
     }
   }, [])
 
@@ -858,8 +1008,181 @@ export function AssistantWindow({
     }
   }, [draft, queuedAttachments, busy, activeConnectionId, applyCommands, getExecutionObservations, onConsumeQueuedAttachments])
 
+  const patchAssistant = useCallback((id: string, patch: Partial<AssistantMessage>) => {
+    setMessages((prev) => {
+      const next = prev.map((message) => message.id === id ? { ...message, ...patch } : message)
+      const sessionId = callieSessionRef.current
+      if (sessionId && modeRef.current === "callie") saveCallieTranscript(sessionId, next)
+      return next
+    })
+  }, [])
+
+  const sendCallie = useCallback(async (textOverride?: string) => {
+    const pendingAttachments = queuedAttachments
+    const text = (textOverride ?? draft).trim() || (pendingAttachments.length > 0 ? "Take a look at this." : "")
+    if ((!text && pendingAttachments.length === 0) || busy) return
+    setDraft("")
+    onConsumeQueuedAttachments(pendingAttachments.map((attachment) => attachment.id))
+    setBusy(true)
+    const userMsg = newAssistantMessage("user", text, {
+      attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
+    })
+    const assistantMsg = newAssistantMessage("assistant", "")
+    setMessages((prev) => {
+      const next = [...prev, userMsg, assistantMsg]
+      const sessionId = callieSessionRef.current
+      if (sessionId) saveCallieTranscript(sessionId, next)
+      return next
+    })
+    const controller = new AbortController()
+    turnAbortRef.current = controller
+    const clientTurnId = crypto.randomUUID()
+    clientTurnRef.current = clientTurnId
+    try {
+      let sessionId = callieSessionRef.current
+      if (!sessionId) {
+        const created = await createCalliopeSession({
+          title: "desktop",
+          agentKey: "calliope",
+          originClient: "datarabbit",
+        })
+        sessionId = created.id
+        setCallieSessionId(sessionId)
+        callieSessionRef.current = sessionId
+        saveCallieSessionId(sessionId)
+        setCallieSessions((prev) => [created, ...prev.filter((session) => session.id !== created.id)])
+      }
+      const context = buildAssistantDesktopContext(
+        windowsRef.current,
+        paramsRef.current,
+        schemaRef.current,
+        lastReportRef.current,
+        getExecutionObservations(),
+        focusedRef.current,
+      )
+      const result = await streamCalliopeTurn({
+        sessionId,
+        message: text,
+        clientTurnId,
+        clientContext: context,
+        attachments: pendingAttachments.map((attachment) => ({
+          name: attachment.name,
+          data_url: attachment.dataUrl,
+        })),
+        signal: controller.signal,
+        onUpdate: (state) => {
+          patchAssistant(assistantMsg.id, {
+            text: state.text,
+            tools: state.tools,
+            error: Boolean(state.error),
+          })
+          for (const batch of state.commandBatches) {
+            if (!batch.callId || appliedCallsRef.current.has(batch.callId)) continue
+            appliedCallsRef.current.add(batch.callId)
+            rememberAppliedDesktopCall(batch.callId)
+            void applyCommands(batch.commands as AssistantCommand[]).then((report) => {
+              lastReportRef.current = report.length > 0 ? report : lastReportRef.current
+              setMessages((prev) => prev.map((message) => {
+                if (message.id !== assistantMsg.id) return message
+                return {
+                  ...message,
+                  commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
+                  report: [...(message.report ?? []), ...report],
+                }
+              }))
+            })
+          }
+        },
+      })
+      patchAssistant(assistantMsg.id, {
+        text: result.text || result.error || "",
+        error: Boolean(result.error) && !result.text,
+        tools: result.tools,
+      })
+    } catch (err) {
+      const stopped = err instanceof DOMException && err.name === "AbortError"
+      setMessages((prev) => prev.map((message) => {
+        if (message.id !== assistantMsg.id) return message
+        if (stopped) return { ...message, text: message.text || "Stopped." }
+        return {
+          ...message,
+          text: err instanceof Error ? err.message : "something went sideways — try again?",
+          error: true,
+        }
+      }))
+    } finally {
+      turnAbortRef.current = null
+      clientTurnRef.current = null
+      setBusy(false)
+      inputRef.current?.view?.focus()
+    }
+  }, [draft, queuedAttachments, busy, applyCommands, getExecutionObservations, onConsumeQueuedAttachments, patchAssistant])
+
+  const stopCallie = useCallback(() => {
+    turnAbortRef.current?.abort()
+    const sessionId = callieSessionRef.current
+    if (sessionId) {
+      void stopCalliopeTurn(sessionId, { clientTurnId: clientTurnRef.current }).catch(() => {})
+    }
+  }, [])
+
+  const switchMode = useCallback((next: AssistantChatMode) => {
+    if (busy || next === mode) return
+    setMode(next)
+    modeRef.current = next
+    saveAssistantChatMode(next)
+    if (next === "classic") {
+      const local = loadThreadLocal()
+      setMessages(local)
+      void fetchThreadRemote().then((remote) => {
+        setMessages((current) => {
+          const merged = mergeAssistantThreads(remote, current.length ? current : local)
+          saveThreadLocal(merged)
+          return merged
+        })
+      })
+      return
+    }
+    const saved = loadCallieSessionId()
+    setCallieSessionId(saved)
+    callieSessionRef.current = saved
+    setMessages(saved ? loadCallieTranscript(saved) as AssistantMessage[] : [])
+    void listCalliopeSessions("datarabbit").then((sessions) => setCallieSessions(sessions)).catch(() => {})
+  }, [busy, mode])
+
+  const openCallieSession = useCallback(async (sessionId: string) => {
+    if (busy) return
+    setCallieSessionId(sessionId)
+    callieSessionRef.current = sessionId
+    saveCallieSessionId(sessionId)
+    const local = loadCallieTranscript(sessionId)
+    if (local.length > 0) {
+      setMessages(local as AssistantMessage[])
+      return
+    }
+    try {
+      const detail = await getCalliopeSession(sessionId)
+      const next = messagesFromTurns(detail.turns) as AssistantMessage[]
+      setMessages(next)
+      saveCallieTranscript(sessionId, next)
+    } catch (err) {
+      setMessages([newAssistantMessage("assistant", err instanceof Error ? err.message : "Could not open that session.", { error: true })])
+    }
+  }, [busy])
+
+  const startNewCallieSession = useCallback(async () => {
+    if (busy) return
+    setCallieSessionId(null)
+    callieSessionRef.current = null
+    saveCallieSessionId(null)
+    setMessages([])
+  }, [busy])
+
   // Keep the ref current so a recording that finishes async fires the latest send.
-  sendRef.current = send
+  sendRef.current = (text) => {
+    if (modeRef.current === "callie") void sendCallie(text)
+    else void send(text)
+  }
 
   // Bubble plate: each utterance carries its own translucent blur backdrop so
   // the transcript floats over any wallpaper — the container paints nothing.
@@ -871,6 +1194,45 @@ export function AssistantWindow({
 
   return (
     <div className="relative flex h-full flex-col">
+      <div className="flex shrink-0 items-center gap-1.5 px-2 pb-1 pt-0.5">
+        {(["callie", "classic"] as const).map((choice) => (
+          <button
+            key={choice}
+            type="button"
+            disabled={busy}
+            onClick={() => switchMode(choice)}
+            className="rounded-full px-2 py-0.5 text-[10px] disabled:opacity-40"
+            style={{
+              background: mode === choice
+                ? "color-mix(in oklch, var(--main) 18%, transparent)"
+                : "color-mix(in oklch, var(--background) 55%, transparent)",
+              border: `1px solid color-mix(in oklch, var(--main) ${mode === choice ? 40 : 16}%, transparent)`,
+              color: mode === choice ? "var(--main)" : "color-mix(in oklch, var(--foreground) 55%, transparent)",
+            }}
+          >
+            {choice === "callie" ? "Callie" : "Desktop (classic)"}
+          </button>
+        ))}
+        {mode === "callie" ? (
+          <select
+            aria-label="Callie session"
+            className="ml-auto max-w-[46%] truncate rounded-full border border-chrome-border/50 bg-transparent px-2 py-0.5 text-[10px] text-chrome-text/70"
+            value={callieSessionId ?? ""}
+            disabled={busy}
+            onChange={(event) => {
+              const value = event.target.value
+              if (value === "__new__") void startNewCallieSession()
+              else if (value) void openCallieSession(value)
+            }}
+          >
+            <option value="">{callieSessionId ? "session" : "new chat"}</option>
+            {callieSessions.map((session) => (
+              <option key={session.id} value={session.id}>{session.title || "DataRabbit"}</option>
+            ))}
+            <option value="__new__">New chat</option>
+          </select>
+        ) : null}
+      </div>
       {messages.some((m) => slateAt == null || m.at > slateAt) ? (
         <button
           type="button"
@@ -949,9 +1311,19 @@ export function AssistantWindow({
                 />
               )}
             </div>
-            I can see the desktop — every block, every filter.
-            <br />
-            Ask about the data, or ask me to put something up.
+            {mode === "callie" ? (
+              <>
+                Callie can see this desktop and change it.
+                <br />
+                The chat is a normal Calliope session, so it also shows up on the Floor.
+              </>
+            ) : (
+              <>
+                I can see the desktop — every block, every filter.
+                <br />
+                Ask about the data, or ask me to put something up.
+              </>
+            )}
           </div>
         ) : null}
         <div className="flex flex-col gap-4">
@@ -1010,15 +1382,25 @@ export function AssistantWindow({
                       <AssistantAttachmentGallery attachments={m.attachments} />
                     ) : null}
                     {(() => {
-                      const display = voiceScripts[m.id]
+                      const raw = voiceScripts[m.id]
                         ? stripAudioTags(voiceScripts[m.id])
                         : assistantReplyForDisplay(m.text)
+                      const display = mode === "callie" ? assistantTextForDisplay(raw) : raw
                       return speaking && speakingId === m.id ? (
                         <KaraokeText text={display} />
                       ) : (
                         display
                       )
                     })()}
+                    {m.tools?.length ? (
+                      <div className="mt-1.5 flex flex-col gap-0.5">
+                        {m.tools.map((tool) => (
+                          <div key={tool.callId} className="truncate text-[10.5px] text-chrome-text/55" title={tool.detail || tool.name}>
+                            {tool.status === "failed" ? "✕" : tool.status === "running" ? "…" : "✓"} {tool.name}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                   {voiceScripts[m.id] ? (
                     <span className="relative mt-[3px] shrink-0 self-start">
@@ -1306,21 +1688,36 @@ export function AssistantWindow({
               editorRef={inputRef}
               value={draft}
               onChange={setDraft}
-              onSend={() => void send()}
-              disabled={busy || !activeConnectionId}
+              onSend={() => {
+                if (mode === "callie") void sendCallie()
+                else void send()
+              }}
+              disabled={busy || (mode === "classic" && !activeConnectionId)}
               placeholder={
                 recording
                   ? "listening…"
-                  : activeConnectionId
-                    ? "ask the desktop…"
-                    : "connect to a database first"
+                  : mode === "callie"
+                    ? "ask Callie…"
+                    : activeConnectionId
+                      ? "ask the desktop…"
+                      : "connect to a database first"
               }
             />
+            {mode === "callie" && busy ? (
+              <button
+                type="button"
+                onClick={stopCallie}
+                title="Stop Callie"
+                className="mb-1 rounded-full border border-main/40 px-2 py-1 text-[10px] text-main/80 hover:text-main"
+              >
+                Stop
+              </button>
+            ) : null}
             {sttReady(voice) ? (
               <button
                 type="button"
                 onClick={() => void toggleMic()}
-                disabled={voiceBusy || busy || !activeConnectionId}
+                disabled={voiceBusy || busy || (mode === "classic" && !activeConnectionId)}
                 title={recording ? "Stop & transcribe" : "Speak"}
                 className={cn(
                   "mb-1 grid h-7 w-7 shrink-0 place-items-center rounded-full border transition-colors disabled:opacity-40",

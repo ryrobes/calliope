@@ -22867,6 +22867,94 @@ def _computer_operation(name, session_id, **kwargs):
                     'error': {'code': exc.code, 'message': str(exc)}}
 
 
+def _datarabbit_desktop_tool(commands):
+    """Validate canvas ops for the Hermes run's own DataRabbit session.
+
+    The session id comes from the trusted Hermes envelope, not from the model.
+    A normal Calliope notebook, a guessed session, or an untrusted transport
+    gets a refusal. Nothing here touches the desktop; the browser applies the
+    accepted commands after the turn stream re-validates them.
+    """
+    import calliope_access
+    import datarabbit_desktop
+    authorization = _application_authorization_context()
+    if (
+        not getattr(authorization, "subject", None)
+        or not getattr(authorization, "session_ref", None)
+        or not _is_trusted_hermes_transport(getattr(authorization, "client_id", None))
+    ):
+        return {"ok": False, "commands": [], "rejected": [], "error": {
+            "code": "DATARABBIT_SESSION_REQUIRED",
+            "message": "datarabbit_desktop is only available inside a DataRabbit session.",
+        }}
+    try:
+        with _conn() as conn:
+            row = conn.execute(
+                "SELECT id::text AS id, owner_email, "
+                "coalesce(origin_client, 'calliope') AS origin_client "
+                "FROM rvbbit.calliope_sessions WHERE hermes_session_id=%s",
+                (authorization.session_ref,),
+            ).fetchone()
+            if not row or str(row.get("origin_client") or "") != "datarabbit":
+                return {"ok": False, "commands": [], "rejected": [], "error": {
+                    "code": "DATARABBIT_SESSION_REQUIRED",
+                    "message": "This session was not opened from DataRabbit.",
+                }}
+            try:
+                calliope_access.require_participant(conn, row["id"], authorization.subject)
+            except calliope_access.CalliopeAccessError as exc:
+                return {"ok": False, "commands": [], "rejected": [], "error": {
+                    "code": exc.code, "message": str(exc),
+                }}
+            session_id = str(row["id"])
+    except Exception as exc:  # noqa: BLE001 — a missing column during a rolling upgrade refuses closed
+        return {"ok": False, "commands": [], "rejected": [], "error": {
+            "code": "DATARABBIT_SESSION_REQUIRED",
+            "message": f"DataRabbit desktop commands are not available yet ({type(exc).__name__}).",
+        }}
+    validated = datarabbit_desktop.validate_commands(commands)
+    validated["ok"] = "error" not in validated
+    validated["session_id"] = session_id
+    if validated["ok"] and validated.get("commands"):
+        validated["message"] = (
+            "Queued for the DataRabbit dock. The desktop applies these commands itself. "
+            "Tell the user what you asked the desktop to do. Do not quote this JSON, "
+            "and do not say the desktop application is pending."
+        )
+    return validated
+
+
+def _mcp_datarabbit_desktop(commands: list):
+    """Drive the DataRabbit desktop for this DataRabbit session only.
+
+    Pass commands, a list of at most 12 rvbbit.desktop_commands.v1 objects.
+    Each object has op: create_block, update_block, close_block, focus_block,
+    emit_param, capture, upsert_plate, patch_plate, open_plate, upsert_layout,
+    patch_layout, open_layout, register_kit, open_panel, or publish_deck.
+    create_block may include name, title, sql, chart, app, place, and size.
+    update_block needs target and patch. emit_param needs block, field, and value.
+    focus_block, close_block need target. capture target is plate:<id> or block:<name>.
+    Plate ops need plate_id (upsert_plate also needs template). Layout ops need
+    layout_id. open_panel needs panel. register_kit needs kit and title.
+    publish_deck needs name and spec.deck.slides.
+
+    The tool validates and returns the commands. It does not apply them, run SQL,
+    open a shell, or publish a Calliope Stage surface. DataRabbit applies the
+    accepted commands and reports apply_report on the next desktop snapshot.
+    This is not open_desktop. Calls from a notebook that was not opened in
+    DataRabbit are refused.
+    """
+    count = len(commands) if isinstance(commands, list) else 0
+    return _logged(
+        "datarabbit_desktop",
+        {"commands": count},
+        lambda: _datarabbit_desktop_tool(commands),
+    )
+
+
+_mcp_datarabbit_desktop.__annotations__ = {"commands": list}
+
+
 def _mcp_open_desktop(session_id: str, goal: str):
     """Open Callie's persistent computer for this task. All threads in this
     installation share one desktop; concurrent tasks queue. Login state and
@@ -31562,6 +31650,7 @@ def _register(mcp):
     mcp.tool(name="archive_calliope_playbook")(_mcp_archive_calliope_playbook)
     mcp.tool(name="draft_calliope_instrument")(_mcp_draft_calliope_instrument)
     mcp.tool(name="draft_calliope_workflow")(_mcp_draft_calliope_workflow)
+    mcp.tool(name="datarabbit_desktop")(_mcp_datarabbit_desktop)
     mcp.tool(name="open_desktop")(_mcp_open_desktop)
     mcp.tool(name="desktop_exec")(_mcp_desktop_exec)
     mcp.tool(name="finish_desktop")(_mcp_finish_desktop)

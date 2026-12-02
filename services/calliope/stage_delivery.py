@@ -25,6 +25,9 @@ STAGE_TOOLS = frozenset({
     "read_calliope_playbook", "approve_calliope_playbook", "set_calliope_playbook_access",
     "archive_calliope_playbook", "create_calliope_sketch", "update_calliope_sketch",
     "capture_live_app", "render_pdf", "export_to_google_sheets",
+    # DataRabbit canvas ops. Hermes only attaches tool.result_ready (with the
+    # result) for names in this set; tool.completed arrives without one.
+    "datarabbit_desktop",
     "run_business_logic", "execute_business_logic", "read_business_logic_receipt",
 })
 MEDIA_TOOLS = frozenset({
