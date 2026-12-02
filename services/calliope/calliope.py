@@ -474,6 +474,7 @@ _KNOWN_TOOLS = {
     "set_calliope_playbook_access",
     "archive_calliope_playbook",
     "propose_calliope_computer_action",
+    "datarabbit_desktop",
 }
 _ARTIFACT_TOOLS = stage_delivery.ARTIFACT_TOOLS
 
@@ -4011,6 +4012,24 @@ ALTER TABLE rvbbit.calliope_sessions
     ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'chat';
 ALTER TABLE rvbbit.calliope_sessions
     ADD COLUMN IF NOT EXISTS specialist_key text;
+-- Which product opened the notebook. DataRabbit sessions stay ordinary
+-- Calliope sessions (visible on the Floor) and are the only ones that may
+-- carry a desktop snapshot or drive the DataRabbit canvas.
+ALTER TABLE rvbbit.calliope_sessions
+    ADD COLUMN IF NOT EXISTS origin_client text NOT NULL DEFAULT 'calliope';
+DO $do$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname='calliope_sessions_origin_client_check'
+          AND conrelid='rvbbit.calliope_sessions'::regclass
+    ) THEN
+        ALTER TABLE rvbbit.calliope_sessions
+            ADD CONSTRAINT calliope_sessions_origin_client_check
+            CHECK (origin_client IN ('calliope','datarabbit'));
+    END IF;
+END
+$do$;
 -- "Fork from here": where this chat was copied from (calliope_fork.py).
 ALTER TABLE rvbbit.calliope_sessions
     ADD COLUMN IF NOT EXISTS forked_from jsonb;
@@ -36827,6 +36846,7 @@ _DURABLE_TURN_EVENT_TYPES = {
     "tool.started",
     "tool.completed",
     "tool.failed",
+    "calliope.desktop_commands",
 }
 
 
@@ -36869,6 +36889,13 @@ def _compact_turn_stream_event(frame: bytes) -> tuple[str, dict[str, Any]] | Non
         ) or {"todos": [], "confirmed": False}
         if updated_at:
             payload["updated_at"] = updated_at
+    elif event == "calliope.desktop_commands":
+        commands = payload.get("commands")
+        payload = {
+            "turn_id": payload.get("turn_id"),
+            "call_id": str(payload.get("call_id") or "")[:120],
+            "commands": commands if isinstance(commands, list) else [],
+        }
     elif event in {"calliope.draft", "calliope.progress"}:
         # Committed display notes survive in chat; draft snapshots remain small.
         limit = 40_000 if event == "calliope.progress" else 4_000
@@ -37895,10 +37922,14 @@ async def _create_session_record(
     specialist_key: str | None = None,
     team_mode: bool = False,
     workspace_kind: str | None = None,
+    origin_client: str = "calliope",
 ) -> dict[str, Any]:
     """Create the paired Hermes and user-owned Calliope session."""
     if workspace_kind not in {None, "system"}:
         raise ValueError("Unknown workspace kind")
+    origin_client = str(origin_client or "calliope").strip().lower()
+    if origin_client not in {"calliope", "datarabbit"}:
+        raise ValueError("Unknown session origin")
     title = re.sub(r"\s+", " ", str(title or "New inquiry")).strip()[:120] or "New inquiry"
     title_source = str(title_source or "system").strip().lower()
     if title_source not in {"provisional", "generated", "manual", "system"}:
@@ -37933,11 +37964,12 @@ async def _create_session_record(
             row = conn.execute(
                 "INSERT INTO rvbbit.calliope_sessions "
                 "(id,owner_email,hermes_session_id,title,title_source,purpose,"
-                "specialist_key,design_profile_version_id,team_mode,authoring_mode,workspace_kind) "
-                "VALUES (%s::uuid,%s,%s,%s,%s,%s,%s,%s::uuid,%s,%s,%s) RETURNING *",
+                "specialist_key,design_profile_version_id,team_mode,authoring_mode,"
+                "workspace_kind,origin_client) "
+                "VALUES (%s::uuid,%s,%s,%s,%s,%s,%s,%s::uuid,%s,%s,%s,%s) RETURNING *",
                 (local_id, owner, hermes_id, title, title_source, purpose,
                  normalized_specialist_key,
-                 None, team_mode, "html", workspace_kind),
+                 None, team_mode, "html", workspace_kind, origin_client),
             ).fetchone()
             if default_sketch:
                 _insert_default_session_sketch(conn, owner, local_id)
@@ -41759,6 +41791,9 @@ def register_calliope_routes(
                 "message_id": turn.get("hermes_message_id"),
                 "content": assistant_message,
             })
+        for item in _turn_event_ledger(conn_factory, turn_id, limit=2_000):
+            if item["event_type"] == "calliope.desktop_commands":
+                yield _sse("calliope.desktop_commands", item["payload"])
         if surfaces:
             yield _sse("calliope.surfaces", {
                 "turn_id": turn_id,
@@ -41795,6 +41830,7 @@ def register_calliope_routes(
         preclaimed: bool = False,
     ) -> AsyncIterator[bytes]:
         """Reattach projection to the exact Hermes run after a server restart."""
+        import datarabbit_desktop
         turn_id = str(turn["id"])
         if not preclaimed:
             claimed = _claim_turn_execution(conn_factory, turn_id)
@@ -41849,6 +41885,8 @@ def register_calliope_routes(
         hermes_message_id = turn.get("hermes_message_id")
         completed = False
         inserted_surface_count = 0
+        desktop_seen: set[str] = set()
+        desktop_log: list[dict[str, Any]] = []
         timeout = httpx.Timeout(None, connect=10.0, write=45.0, pool=10.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -41910,6 +41948,13 @@ def register_calliope_routes(
                         })
                     elif event in {"tool.completed", "tool.result_ready"}:
                         tool_name = str(data.get("tool_name") or "warehouse tool")
+                        desktop_payload = datarabbit_desktop.desktop_event_from_tool(
+                            session.get("origin_client"), event, data, desktop_seen,
+                        )
+                        if desktop_payload:
+                            desktop_payload["turn_id"] = turn_id
+                            desktop_log.append(desktop_payload)
+                            yield _sse("calliope.desktop_commands", desktop_payload)
                         todo_snapshot = _hermes_todo_snapshot(
                             tool_name,
                             result=data.get("result"),
@@ -42010,6 +42055,14 @@ def register_calliope_routes(
                     "complete",
                     usage,
                 )
+                if desktop_log:
+                    response_receipt["desktop_commands"] = [
+                        {
+                            "call_id": item.get("call_id") or "",
+                            "commands": datarabbit_desktop.summarize_commands(item.get("commands") or []),
+                        }
+                        for item in desktop_log
+                    ]
                 _store_response_receipt(conn_factory, turn_id, response_receipt)
             except Exception:
                 response_receipt = {}
@@ -53209,6 +53262,9 @@ def register_calliope_routes(
             if str(request.query_params.get("purpose") or "").strip().lower() == "setup"
             else "chat"
         )
+        origin_client = str(request.query_params.get("origin_client") or "").strip().lower()
+        if origin_client not in {"", "calliope", "datarabbit"}:
+            return json_response({"error": {"code": "INVALID_ORIGIN_CLIENT"}}, 400)
         with conn_factory() as conn:
             rows = conn.execute(
                 "SELECT s.*, (count(DISTINCT t.id) FILTER "
@@ -53308,6 +53364,7 @@ def register_calliope_routes(
                 "WHERE rvbbit.calliope_session_can_view(s.id,%s,false) "
                 "AND s.purpose=%s "
                 "AND (%s<>'setup' OR lower(s.owner_email)=lower(%s)) "
+                "AND (%s='' OR coalesce(s.origin_client,'calliope')=%s) "
                 "GROUP BY s.id,b.id,b.brief_date,b.timezone,"
                 " wr.workflow_run_id,wr.workflow_id,wr.workflow_version,wr.workflow_name,"
                 " wr.workflow_run_status,wr.workflow_run_trigger_kind,"
@@ -53320,7 +53377,7 @@ def register_calliope_routes(
                 " ac.action_handoff_surface_id,ac.action_id,ac.action_title,"
                 " ac.action_created_at,sn.session_id,sn.synopsis,sn.status,sn.updated_at "
                 "ORDER BY s.updated_at DESC",
-                (owner, owner, purpose, purpose, owner),
+                (owner, owner, purpose, purpose, owner, origin_client, origin_client),
             ).fetchall()
             thread_rows = (
                 _specialist_thread_rows(conn, owner) if purpose == "chat" else []
@@ -55091,6 +55148,11 @@ def register_calliope_routes(
         title = requested_title or "New inquiry"
         title_source = "manual" if requested_title else "provisional"
         requested_agent = str((body or {}).get("agent_key") or "calliope").strip().lower()
+        requested_origin = str((body or {}).get("origin_client") or "calliope").strip().lower()
+        if requested_origin not in {"calliope", "datarabbit"}:
+            return json_response({"error": {"code": "INVALID_ORIGIN_CLIENT"}}, 400)
+        if requested_origin == "datarabbit" and "datarabbit" not in title.lower():
+            title = f"DataRabbit · {title}"[:120]
         try:
             row = await _create_session_record(
                 config,
@@ -55100,6 +55162,7 @@ def register_calliope_routes(
                 title_source=title_source,
                 default_sketch=True,
                 specialist_key=requested_agent,
+                origin_client=requested_origin,
             )
             if requested_title:
                 await _sync_hermes_session_title(
@@ -57741,6 +57804,26 @@ def register_calliope_routes(
                 {"error": {"code": "BAD_ORIGIN_CONTEXT", "message": str(exc)}},
                 400,
             )
+        import datarabbit_desktop
+        try:
+            client_context = datarabbit_desktop.prepare_client_context(
+                (body or {}).get("client_context") if "client_context" in (body or {}) else None
+            )
+        except ValueError as exc:
+            return json_response(
+                {"error": {"code": "BAD_CLIENT_CONTEXT", "message": str(exc)}},
+                400,
+            )
+        if client_context is not None and str(session.get("origin_client") or "calliope") != "datarabbit":
+            return json_response(
+                {
+                    "error": {
+                        "code": "CLIENT_CONTEXT_NOT_AVAILABLE",
+                        "message": "Desktop context is only accepted on a DataRabbit session.",
+                    }
+                },
+                400,
+            )
         if (
             not message and not decoded and not spatial_selections
             and not evidence_refs and not object_refs and not origin_context
@@ -58468,6 +58551,8 @@ def register_calliope_routes(
             primary_assistant_text = ""
             visual_review_text = ""
             visual_revision_happened = False
+            desktop_seen: set[str] = set()
+            desktop_log: list[dict[str, Any]] = []
             assistant_segment = ""
             latest_progress_intent = ""
             progress_sequence = 0
@@ -58647,6 +58732,8 @@ def register_calliope_routes(
                             "Address the current speaker; prior messages may be from other people. "
                             "Tool authority follows the current speaker, not the thread owner."
                         ) + room_context["instructions"]
+                        if str(session.get("origin_client") or "calliope") == "datarabbit":
+                            run_instructions += datarabbit_desktop.instruction_block(client_context)
                         async for event, data in _iter_hermes_run(
                             client,
                             config,
@@ -58813,6 +58900,13 @@ def register_calliope_routes(
                                         tool_name = str(
                                             data.get("tool_name") or "warehouse tool"
                                         )
+                                        desktop_payload = datarabbit_desktop.desktop_event_from_tool(
+                                            session.get("origin_client"), event, data, desktop_seen,
+                                        )
+                                        if desktop_payload:
+                                            desktop_payload["turn_id"] = turn_id
+                                            desktop_log.append(desktop_payload)
+                                            yield _sse("calliope.desktop_commands", desktop_payload)
                                         todo_snapshot = _hermes_todo_snapshot(
                                             tool_name,
                                             result=data.get("result"),
@@ -59106,6 +59200,16 @@ def register_calliope_routes(
                         "complete" if completed else "partial",
                         turn_usage,
                     )
+                    if desktop_log:
+                        response_receipt["desktop_commands"] = [
+                            {
+                                "call_id": item.get("call_id") or "",
+                                "commands": datarabbit_desktop.summarize_commands(
+                                    item.get("commands") or []
+                                ),
+                            }
+                            for item in desktop_log
+                        ]
                     if feedback_count or diagnostic_count:
                         response_receipt["visual_review"] = {
                             "checks": feedback_count,
