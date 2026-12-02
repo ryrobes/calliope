@@ -103,6 +103,30 @@ def test_desktop_event_is_datarabbit_only_and_deduped():
     assert desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", other_server, set()) is None
 
 
+def test_specialist_named_tool_completed_yields_a_desktop_event():
+    """A specialist profile publishes the canvas tool as mcp__Specialist__datarabbit_desktop.
+
+    tool.completed on that wire name carries the validated commands. The same
+    call id is not forwarded again, and an unknown server still is not the canvas.
+    """
+    data = {
+        "tool_name": "mcp__Specialist__datarabbit_desktop",
+        "call_id": "spec-1",
+        "result": {"commands": [{"op": "focus_block", "target": "revenue"}]},
+    }
+    seen: set[str] = set()
+    event = desktop.desktop_event_from_tool("datarabbit", "tool.completed", data, seen)
+    assert event["call_id"] == "spec-1"
+    assert event["commands"] == [{"op": "focus_block", "target": "revenue"}]
+    assert seen == {"spec-1"}
+    assert desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", data, seen) is None
+    assert desktop.desktop_event_from_tool("calliope", "tool.completed", data, set()) is None
+    assert desktop.is_desktop_tool("mcp__Specialist__datarabbit_desktop")
+    assert desktop.is_desktop_tool("mcp__Warehouse__datarabbit_desktop")
+    assert not desktop.is_desktop_tool("mcp__Other__datarabbit_desktop")
+    assert not desktop.is_desktop_tool("mcp__Specialist/evil__datarabbit_desktop")
+
+
 def test_hermes_result_envelope_unwraps_to_commands():
     """Shape captured from a live Hermes tool.result_ready for the Warehouse MCP tool.
 

@@ -52,18 +52,20 @@ import {
   loadAssistantChatMode,
   loadCallieSessionId,
   loadCallieTranscript,
+  loadCallieTranscriptStamp,
   messagesFromTurns,
   rememberAppliedDesktopCall,
   saveAssistantChatMode,
   saveCallieSessionId,
   saveCallieTranscript,
+  saveCallieTranscriptStamp,
   stopCalliopeTurn,
   streamCalliopeTurn,
   type AssistantChatMode,
   type CalliopeAgent,
   type CalliopeSessionSummary,
 } from "@/lib/desktop/calliope-session"
-import { assistantTextForDisplay } from "@/lib/desktop/calliope-turn"
+import { assistantTextForDisplay, serverTranscriptIsNewer, transcriptNeedsServerRefresh } from "@/lib/desktop/calliope-turn"
 import {
   CLASSIC_WINDOW_ID,
   activeTurnToReattach,
@@ -131,6 +133,8 @@ interface AssistantWindowProps {
   agentKey?: string
   windowKind?: "callie" | "classic"
   foreground?: boolean
+  /** Session row updated_at from the dock's session-events refresh. */
+  sessionUpdatedAt?: string | null
   agents?: CalliopeAgent[]
   onActivity?: () => void
   onRequestClassic?: () => void
@@ -343,7 +347,7 @@ function ChatsMenu({
   onCloseChat: (id: string) => void
 }) {
   const openIds = new Set(windows.map((window) => window.id))
-  const past = sessions.filter((session) => !openIds.has(session.id)).slice(0, 8)
+  const past = sessions.filter((session) => !openIds.has(session.id)).slice(0, 4)
   const roster = agents.length ? agents : [CALLIE_AGENT]
   return (
     <div
@@ -351,7 +355,14 @@ function ChatsMenu({
       style={{ ...paneButtonStyle(), color: "var(--foreground)" }}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      {windows.length ? <div className="px-1.5 py-1 text-[9px] uppercase tracking-wide opacity-50">Open</div> : null}
+      <div className="px-1.5 py-1 text-[9px] uppercase tracking-wide opacity-50">New chat</div>
+      {roster.map((agent) => (
+        <button key={agent.key} type="button" disabled={creating} className="block w-full truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10 disabled:opacity-40" onClick={() => onStart(agent)}>
+          {agent.primary ? "Callie" : agent.name}
+          {agent.primary ? <span className="opacity-50"> · default</span> : null}
+        </button>
+      ))}
+      {windows.length ? <div className="px-1.5 pb-1 pt-2 text-[9px] uppercase tracking-wide opacity-50">Open</div> : null}
       {windows.map((window) => (
         <div key={window.id} className="flex items-center gap-1">
           <button type="button" className="min-w-0 flex-1 truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10" onClick={() => onFocus(window.id)}>
@@ -367,13 +378,6 @@ function ChatsMenu({
       {past.map((session) => (
         <button key={session.id} type="button" className="block w-full truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10" onClick={() => onReopen(session)}>
           {session.title || "DataRabbit"}
-        </button>
-      ))}
-      <div className="px-1.5 pb-1 pt-2 text-[9px] uppercase tracking-wide opacity-50">New chat</div>
-      {roster.map((agent) => (
-        <button key={agent.key} type="button" disabled={creating} className="block w-full truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10 disabled:opacity-40" onClick={() => onStart(agent)}>
-          {agent.primary ? "Callie" : agent.name}
-          {agent.primary ? <span className="opacity-50"> · default</span> : null}
         </button>
       ))}
       {!openIds.has(CLASSIC_WINDOW_ID) ? (
@@ -644,6 +648,7 @@ export function AssistantDock({
                   agentKey={pane.agentKey}
                   windowKind={pane.kind}
                   foreground={focused}
+                  sessionUpdatedAt={sessions.find((session) => session.id === pane.id)?.updated_at ?? null}
                   agents={agents}
                   onActivity={() => updateDock((current) => markDockActivity(current, pane.id))}
                   onRequestClassic={openClassic}
@@ -748,6 +753,7 @@ export function AssistantWindow({
   agentKey: agentKeyProp = "calliope",
   windowKind,
   foreground = true,
+  sessionUpdatedAt = null,
   agents,
   onActivity,
   onRequestClassic,
@@ -1093,15 +1099,23 @@ export function AssistantWindow({
         return
       }
       let transcript = loadCallieTranscript(current) as AssistantMessage[]
-      if (callieTranscriptIsPartial(transcript)) {
+      const summaryForStamp = sessions.find((session) => session.id === current)
+      const stale = transcriptNeedsServerRefresh(
+        loadCallieTranscriptStamp(current),
+        summaryForStamp?.updated_at,
+      )
+      if (callieTranscriptIsPartial(transcript) || stale) {
         try {
           const detail = await getCalliopeSession(current)
           const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
-          if (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript)) {
-            transcript = serverTranscript
-          } else if (!transcript.length && serverTranscript.length) {
-            transcript = serverTranscript
+          if (
+            (stale && serverTranscriptIsNewer(transcript, serverTranscript))
+            || (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript))
+            || (!transcript.length && serverTranscript.length)
+          ) {
+            if (serverTranscript.length) transcript = serverTranscript
           }
+          saveCallieTranscriptStamp(current, detail.session.updated_at || summaryForStamp?.updated_at)
         } catch {
           // The door may be offline. The local transcript still lets the user switch modes.
         }
@@ -1167,6 +1181,29 @@ export function AssistantWindow({
       turnAbortRef.current?.abort()
     }
   }, [boundSessionId, slot, windowKind, takeCanvasCommands])
+
+  // A turn finished in another client moves updated_at and lights the unread
+  // dot. The local cache can already look complete, so catch up when that
+  // stamp changes — on the session event and again when the pane is focused.
+  useEffect(() => {
+    if (windowKind === "classic" || !boundSessionId || !sessionUpdatedAt) return
+    if (busy) return
+    if (!transcriptNeedsServerRefresh(loadCallieTranscriptStamp(boundSessionId), sessionUpdatedAt)) return
+    let cancelled = false
+    void getCalliopeSession(boundSessionId).then((detail) => {
+      if (cancelled) return
+      const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
+      const stamp = detail.session.updated_at || sessionUpdatedAt
+      if (serverTranscript.length && serverTranscriptIsNewer(messagesRef.current, serverTranscript)) {
+        setMessages(serverTranscript)
+        saveCallieTranscript(boundSessionId, serverTranscript)
+      }
+      saveCallieTranscriptStamp(boundSessionId, stamp)
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [boundSessionId, sessionUpdatedAt, foreground, busy, windowKind])
 
   useEffect(() => {
     const el = scrollRef.current

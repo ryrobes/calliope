@@ -33,12 +33,26 @@ MAX_DEPTH = 8
 MAX_KEYS = 80
 MAX_LIST = 80
 
-# Hermes names Warehouse MCP tools mcp__<server>__<tool>. Anything else is not
-# this installation's canvas tool, even if the suffix matches.
+# Hermes names the canvas tool mcp__<server>__datarabbit_desktop. Callie is
+# served by Warehouse. A specialist profile is served by Specialist. Any
+# other server is not this installation's canvas tool, even if the suffix matches.
+DESKTOP_TOOL_SERVERS = frozenset({"Warehouse", "Specialist"})
 DESKTOP_TOOL_NAMES = frozenset({
     "datarabbit_desktop",
-    "mcp__Warehouse__datarabbit_desktop",
+    *(f"mcp__{server}__datarabbit_desktop" for server in DESKTOP_TOOL_SERVERS),
 })
+
+
+def is_desktop_tool(name: Any) -> bool:
+    """True for the bare tool and for Warehouse or Specialist MCP names."""
+    tool = str(name or "")
+    if tool == "datarabbit_desktop":
+        return True
+    prefix, suffix = "mcp__", "__datarabbit_desktop"
+    if tool.startswith(prefix) and tool.endswith(suffix):
+        server = tool[len(prefix):-len(suffix)]
+        return server in DESKTOP_TOOL_SERVERS and "/" not in server and "\\" not in server
+    return False
 
 DESKTOP_OPS = (
     "create_block",
@@ -365,7 +379,7 @@ def desktop_event_from_tool(
         return None
     payload = data or {}
     tool = str(payload.get("tool_name") or payload.get("tool") or "")
-    if tool not in DESKTOP_TOOL_NAMES:
+    if not is_desktop_tool(tool):
         return None
     call_id = str(payload.get("call_id") or "")[:120]
     if call_id and call_id in seen:

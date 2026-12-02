@@ -13,6 +13,8 @@ import {
   emptyTurnStreamState,
   parseSseBuffer,
   reduceTurnEvent,
+  serverTranscriptIsNewer,
+  transcriptNeedsServerRefresh,
 } from "../src/lib/desktop/calliope-turn.ts"
 import {
   activeTurnToReattach,
@@ -221,6 +223,23 @@ test("open windows, unread, and a mid-turn reattach survive a refresh", () => {
   const titled = retitleDockWindows(migrated, [{ id: "s-callie", title: "DataRabbit · Studio", specialist_key: "dashboard-studio" }])
   assert.equal(titled.windows[0].title, "DataRabbit · Studio")
   assert.equal(titled.windows[0].agentKey, "dashboard-studio")
+})
+
+test("a cached transcript refreshes when the session stamp moves", () => {
+  assert.equal(transcriptNeedsServerRefresh(null, null), false)
+  assert.equal(transcriptNeedsServerRefresh("t1", "t1"), false)
+  assert.equal(transcriptNeedsServerRefresh("t1", "t2"), true)
+  assert.equal(transcriptNeedsServerRefresh(null, "t2"), true)
+  const local = [
+    { role: "user", text: "hi" },
+    { role: "assistant", text: "hello" },
+  ]
+  assert.equal(serverTranscriptIsNewer(local, local), false)
+  assert.equal(serverTranscriptIsNewer(local, [
+    ...local,
+    { role: "user", text: "again" },
+    { role: "assistant", text: "the reply from the other client" },
+  ]), true)
 })
 
 test("canvas applies from several windows run one at a time", async () => {

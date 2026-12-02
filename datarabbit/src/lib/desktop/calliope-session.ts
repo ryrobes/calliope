@@ -37,6 +37,7 @@ export function saveAssistantChatMode(mode: AssistantChatMode): void {
 const SLOT_KEY = "rvbbit-lens.assistant.calliope-slot.v1"
 const APPLIED_KEY = "rvbbit-lens.assistant.calliope-applied.v1"
 const TRANSCRIPT_KEY = "rvbbit-lens.assistant.calliope-transcript.v1"
+const TRANSCRIPT_STAMP_KEY = "rvbbit-lens.assistant.calliope-transcript-stamp.v1"
 
 export interface CalliopeSessionSummary {
   id: string
@@ -356,6 +357,28 @@ export function loadCallieTranscript(sessionId: string): CallieTranscriptMessage
     return Array.isArray(messages) ? messages : []
   } catch {
     return []
+  }
+}
+
+export function loadCallieTranscriptStamp(sessionId: string): string | null {
+  if (typeof window === "undefined" || !sessionId) return null
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TRANSCRIPT_STAMP_KEY) || "{}") as Record<string, unknown>
+    const stamp = parsed[sessionId]
+    return typeof stamp === "string" && stamp ? stamp : null
+  } catch {
+    return null
+  }
+}
+
+export function saveCallieTranscriptStamp(sessionId: string, updatedAt: string | null | undefined): void {
+  if (typeof window === "undefined" || !sessionId || !updatedAt) return
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TRANSCRIPT_STAMP_KEY) || "{}") as Record<string, string>
+    parsed[sessionId] = updatedAt
+    window.localStorage.setItem(TRANSCRIPT_STAMP_KEY, JSON.stringify(parsed))
+  } catch {
+    // best-effort
   }
 }
 
