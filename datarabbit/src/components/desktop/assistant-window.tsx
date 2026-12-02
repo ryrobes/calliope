@@ -60,6 +60,7 @@ import {
   type AssistantChatMode,
   type CalliopeSessionSummary,
 } from "@/lib/desktop/calliope-session"
+import { assistantTextForDisplay } from "@/lib/desktop/calliope-turn"
 import { useAssistantIdentity } from "@/lib/desktop/assistant-identity"
 import type { AssistantBlockExecutionObservation } from "@/lib/desktop/assistant-execution"
 import type { ReactCodeMirrorRef } from "@uiw/react-codemirror"
@@ -99,6 +100,12 @@ interface AssistantWindowProps {
     commands: AssistantCommand[],
     options?: AssistantApplyOptions,
   ) => Promise<AssistantApplyResult[]>
+}
+
+function callieTranscriptIsPartial(messages: AssistantMessage[]): boolean {
+  if (!messages.length) return true
+  const last = messages[messages.length - 1]
+  return last.role !== "assistant" || !last.text.trim()
 }
 
 function commandChipLabel(cmd: AssistantCommand, report?: AssistantApplyResult): string {
@@ -481,6 +488,8 @@ export function AssistantWindow({
   const appliedCallsRef = useRef<Set<string>>(new Set())
   const turnAbortRef = useRef<AbortController | null>(null)
   const clientTurnRef = useRef<string | null>(null)
+  const applyCommandsRef = useRef(applyCommands)
+  applyCommandsRef.current = applyCommands
 
   // ── Voice ──────────────────────────────────────────────────────────
   const [voice, setVoice] = useState<VoiceSettings>(() => loadVoiceSettings())
@@ -758,22 +767,89 @@ export function AssistantWindow({
         setHydrated(true)
         return
       }
-      const local = loadCallieTranscript(current)
-      if (local.length > 0) setMessages(local)
-      else {
+      let transcript = loadCallieTranscript(current) as AssistantMessage[]
+      if (callieTranscriptIsPartial(transcript)) {
         try {
           const detail = await getCalliopeSession(current)
-          if (!cancelled) setMessages(messagesFromTurns(detail.turns) as AssistantMessage[])
+          const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
+          if (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript)) {
+            transcript = serverTranscript
+          } else if (!transcript.length && serverTranscript.length) {
+            transcript = serverTranscript
+          }
         } catch {
-          // The door may be offline. The empty transcript still lets the user switch modes.
+          // The door may be offline. The local transcript still lets the user switch modes.
         }
       }
-      if (!cancelled) setHydrated(true)
+      if (cancelled) return
+      setMessages(transcript)
+      saveCallieTranscript(current, transcript)
+      setHydrated(true)
+      const summary = sessions.find((session) => session.id === current)
+      const clientTurnId = summary?.active_turn_client_id
+      if (clientTurnId && summary?.active_turn_id) {
+        let assistantId = transcript[transcript.length - 1]?.role === "assistant" && !transcript[transcript.length - 1].text.trim()
+          ? transcript[transcript.length - 1].id
+          : ""
+        if (!assistantId) {
+          const bubble = newAssistantMessage("assistant", "")
+          assistantId = bubble.id
+          setMessages((prev) => [...prev, bubble])
+        }
+        setBusy(true)
+        const controller = new AbortController()
+        turnAbortRef.current = controller
+        clientTurnRef.current = clientTurnId
+        try {
+          const result = await streamCalliopeTurn({
+            sessionId: current,
+            clientTurnId,
+            reattach: true,
+            signal: controller.signal,
+            onUpdate: (state) => {
+              if (cancelled) return
+              setMessages((prev) => prev.map((message) => message.id === assistantId
+                ? { ...message, text: state.text, tools: state.tools, error: Boolean(state.error) }
+                : message))
+              for (const batch of state.commandBatches) {
+                if (!batch.callId || appliedCallsRef.current.has(batch.callId)) continue
+                appliedCallsRef.current.add(batch.callId)
+                rememberAppliedDesktopCall(batch.callId)
+                void applyCommandsRef.current(batch.commands as AssistantCommand[]).then((report) => {
+                  setMessages((prev) => prev.map((message) => message.id === assistantId
+                    ? {
+                        ...message,
+                        commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
+                        report: [...(message.report ?? []), ...report],
+                      }
+                    : message))
+                })
+              }
+            },
+          })
+          if (!cancelled) {
+            setMessages((prev) => {
+              const next = prev.map((message) => message.id === assistantId
+                ? { ...message, text: result.text || message.text || result.error || "", error: Boolean(result.error) && !result.text, tools: result.tools }
+                : message)
+              saveCallieTranscript(current, next)
+              return next
+            })
+          }
+        } catch {
+          // A failed reattach leaves the server transcript in place. The next send starts a new turn.
+        } finally {
+          turnAbortRef.current = null
+          clientTurnRef.current = null
+          if (!cancelled) setBusy(false)
+        }
+      }
     }).catch(() => {
       if (!cancelled) setHydrated(true)
     })
     return () => {
       cancelled = true
+      turnAbortRef.current?.abort()
     }
   }, [])
 
@@ -1306,9 +1382,10 @@ export function AssistantWindow({
                       <AssistantAttachmentGallery attachments={m.attachments} />
                     ) : null}
                     {(() => {
-                      const display = voiceScripts[m.id]
+                      const raw = voiceScripts[m.id]
                         ? stripAudioTags(voiceScripts[m.id])
                         : assistantReplyForDisplay(m.text)
+                      const display = mode === "callie" ? assistantTextForDisplay(raw) : raw
                       return speaking && speakingId === m.id ? (
                         <KaraokeText text={display} />
                       ) : (

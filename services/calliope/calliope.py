@@ -232,6 +232,9 @@ _WORKING_NOTE_TAG_RE = re.compile(
     re.I,
 )
 _MAX_MESSAGE_CHARS = 200_000
+# Attachments already budget 25 MB of image bytes. This stops a multi-megabyte
+# desktop snapshot (or anything else) from being read and then silently clipped.
+_MAX_TURN_BODY_BYTES = 32 * 1024 * 1024
 _MAX_ASSISTANT_CHARS = 40_000
 _BUSINESS_CONTEXT_PACKET_VERSION = 1
 _BUSINESS_CONTEXT_PACKET_MAX_SYSTEMS = 3
@@ -40054,7 +40057,8 @@ def _generate_session_title_sql(
     """Name one provisional notebook through RVBBIT's receipted LLM operator."""
     with conn_factory() as conn:
         session = conn.execute(
-            "SELECT id,title,title_source,hermes_session_id,specialist_key "
+            "SELECT id,title,title_source,hermes_session_id,specialist_key,"
+            "coalesce(origin_client,'calliope') AS origin_client "
             "FROM rvbbit.calliope_sessions "
             "WHERE id=%s::uuid AND owner_email=%s",
             (session_id, owner),
@@ -40086,6 +40090,8 @@ def _generate_session_title_sql(
         title = _generated_session_title((raw or {}).get("title"))
         if not title:
             return None
+        if str(session.get("origin_client") or "") == "datarabbit" and "datarabbit" not in title.lower():
+            title = f"DataRabbit · {title}"[:120]
         row = conn.execute(
             "UPDATE rvbbit.calliope_sessions SET title=%s,title_source='generated',"
             "title_generated_at=now(),updated_at=now() "
@@ -57535,6 +57541,18 @@ def register_calliope_routes(
                            "message": "Continue this conversation in its original messaging channel. It remains readable on the Floor."}},
                 409,
             )
+        if not delivered:
+            try:
+                content_length = int(request.headers.get("content-length") or 0)
+            except (TypeError, ValueError):
+                content_length = 0
+            if content_length > _MAX_TURN_BODY_BYTES:
+                return json_response({
+                    "error": {
+                        "code": "TURN_BODY_TOO_LARGE",
+                        "message": "That turn is too large to send. Shorten the desktop snapshot or attach fewer files.",
+                    }
+                }, 413)
         try:
             body = await request.json()
         except Exception:
@@ -57808,6 +57826,11 @@ def register_calliope_routes(
         try:
             client_context = datarabbit_desktop.prepare_client_context(
                 (body or {}).get("client_context") if "client_context" in (body or {}) else None
+            )
+        except datarabbit_desktop.ClientContextTooLarge as exc:
+            return json_response(
+                {"error": {"code": "CLIENT_CONTEXT_TOO_LARGE", "message": str(exc)}},
+                413,
             )
         except ValueError as exc:
             return json_response(

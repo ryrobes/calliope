@@ -24,12 +24,21 @@ ORIGINS = frozenset({ORIGIN_CALLIOPE, ORIGIN_DATARABBIT})
 # Matches the dock's per-turn cap (ASSISTANT_COMMAND_CAP).
 MAX_COMMANDS = 12
 MAX_CONTEXT_CHARS = 48_000
+# Reject before the sanitizer walks a multi-megabyte snapshot and clips it.
+MAX_CLIENT_CONTEXT_RAW = 256_000
 MAX_COMMAND_CHARS = 500_000
 MAX_STRING = 20_000
 MAX_DOCUMENT = 200_000
 MAX_DEPTH = 8
 MAX_KEYS = 80
 MAX_LIST = 80
+
+# Hermes names Warehouse MCP tools mcp__<server>__<tool>. Anything else is not
+# this installation's canvas tool, even if the suffix matches.
+DESKTOP_TOOL_NAMES = frozenset({
+    "datarabbit_desktop",
+    "mcp__Warehouse__datarabbit_desktop",
+})
 
 DESKTOP_OPS = (
     "create_block",
@@ -111,6 +120,10 @@ _OPS: dict[str, dict[str, frozenset[str]]] = {
     },
 }
 
+class ClientContextTooLarge(ValueError):
+    """The raw snapshot is past the hard cap. Callers answer 413, not a clip."""
+
+
 _SECRET_KEY = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|authorization|cookie|credential)",
     re.I,
@@ -169,6 +182,11 @@ def prepare_client_context(value: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict):
         raise ValueError("client_context must be a JSON object")
+    raw_size = len(json.dumps(value, default=str))
+    if raw_size > MAX_CLIENT_CONTEXT_RAW:
+        raise ClientContextTooLarge(
+            f"client_context is {raw_size} bytes; the limit is {MAX_CLIENT_CONTEXT_RAW}."
+        )
     cleaned = _bound(value, depth=0)
     if not isinstance(cleaned, dict):
         raise ValueError("client_context must be a JSON object")
@@ -295,7 +313,7 @@ def commands_from_tool_result(result: Any) -> list[dict[str, Any]]:
     An error result yields nothing.
     """
     current = result
-    for _ in range(4):
+    for _ in range(6):
         if isinstance(current, str):
             try:
                 current = json.loads(current)
@@ -304,6 +322,10 @@ def commands_from_tool_result(result: Any) -> list[dict[str, Any]]:
             continue
         if isinstance(current, dict) and isinstance(current.get("structuredContent"), dict):
             current = current["structuredContent"]
+            continue
+        # Hermes/MCP wraps the tool's JSON as {"result": "<json string>"}.
+        if isinstance(current, dict) and "commands" not in current and "result" in current:
+            current = current["result"]
             continue
         break
     if not isinstance(current, dict):
@@ -334,7 +356,7 @@ def desktop_event_from_tool(
         return None
     payload = data or {}
     tool = str(payload.get("tool_name") or payload.get("tool") or "")
-    if tool != "datarabbit_desktop" and not tool.endswith("__datarabbit_desktop") and not tool.endswith(".datarabbit_desktop") and not tool.endswith("/datarabbit_desktop"):
+    if tool not in DESKTOP_TOOL_NAMES:
         return None
     call_id = str(payload.get("call_id") or "")[:120]
     if call_id and call_id in seen:

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import {
   CALLIOPE_TURN_EVENTS,
   DESKTOP_OPS,
+  assistantTextForDisplay,
   boundedSelectedCells,
   desktopCommandsFromEvent,
   emptyTurnStreamState,
@@ -78,6 +79,13 @@ test("error events finish the turn with the server message", () => {
   assert.equal(state.done, true)
   assert.equal(state.error, "Hermes run failed")
   assert.equal(state.errorCode, "TURN_FAILED")
+})
+
+test("a quoted tool envelope is not the reply", () => {
+  const envelope = '{"result":"{\\"ok\\":true,\\"commands\\":[{\\"op\\":\\"focus_block\\"}]}"}'
+  assert.equal(assistantTextForDisplay(envelope), "")
+  assert.equal(assistantTextForDisplay(`Focused revenue.\n${envelope}`), "Focused revenue.")
+  assert.equal(assistantTextForDisplay("Focused revenue."), "Focused revenue.")
 })
 
 test("selected grid cells are bounded before they leave the browser", () => {

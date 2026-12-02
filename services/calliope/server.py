@@ -22915,6 +22915,12 @@ def _datarabbit_desktop_tool(commands):
     validated = datarabbit_desktop.validate_commands(commands)
     validated["ok"] = "error" not in validated
     validated["session_id"] = session_id
+    if validated["ok"] and validated.get("commands"):
+        validated["message"] = (
+            "Queued for the DataRabbit dock. The desktop applies these commands itself. "
+            "Tell the user what you asked the desktop to do. Do not quote this JSON, "
+            "and do not say the desktop application is pending."
+        )
     return validated
 
 

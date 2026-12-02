@@ -164,25 +164,50 @@ function upsertTool(
   return next
 }
 
+/** Drop a quoted Hermes tool envelope so the dock does not render raw JSON. */
+export function assistantTextForDisplay(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return ""
+  if (looksLikeToolEnvelope(trimmed)) return ""
+  const stripped = trimmed.replace(/\n*(\{[\s\S]*\})\s*$/, (block, jsonText: string) => (
+    looksLikeToolEnvelope(jsonText.trim()) ? "" : block
+  ))
+  return stripped.trim()
+}
+
+function looksLikeToolEnvelope(text: string): boolean {
+  if (!text.startsWith("{") || !text.endsWith("}")) return false
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false
+    if ("result" in parsed && !("delta" in parsed)) return true
+    return "commands" in parsed && ("ok" in parsed || "schema_version" in parsed)
+  } catch {
+    return false
+  }
+}
+
+function visibleText(value: unknown, fallback = ""): string {
+  const text = typeof value === "string" ? value : fallback
+  return assistantTextForDisplay(text).slice(0, 40_000)
+}
+
 /** Fold one SSE event into the visible turn. Unknown events are ignored. */
 export function reduceTurnEvent(state: TurnStreamState, frame: ParsedSseFrame): TurnStreamState {
   const data = frame.data
   switch (frame.event) {
     case "assistant.delta": {
       const delta = typeof data.delta === "string" ? data.delta : ""
-      return { ...state, text: (state.text + delta).slice(0, 40_000) }
+      return { ...state, text: assistantTextForDisplay(state.text + delta).slice(0, 40_000) }
     }
     case "calliope.draft": {
-      const text = typeof data.text === "string" ? data.text : ""
-      return { ...state, text: text.slice(0, 40_000) }
+      return { ...state, text: visibleText(data.text) }
     }
     case "calliope.progress": {
-      const text = typeof data.text === "string" ? data.text : state.text
-      return { ...state, text: text.slice(0, 40_000) }
+      return { ...state, text: visibleText(data.text, state.text) }
     }
     case "assistant.completed": {
-      const content = typeof data.content === "string" ? data.content : state.text
-      return { ...state, text: content.slice(0, 40_000) }
+      return { ...state, text: visibleText(data.content, state.text) }
     }
     case "calliope.turn.started":
       return {
@@ -192,7 +217,7 @@ export function reduceTurnEvent(state: TurnStreamState, frame: ParsedSseFrame): 
       }
     case "calliope.turn.completed": {
       const message = typeof data.assistant_message === "string" ? data.assistant_message : state.text
-      return { ...state, text: message.slice(0, 40_000), done: true }
+      return { ...state, text: assistantTextForDisplay(message).slice(0, 40_000), done: true }
     }
     case "tool.started":
       return {

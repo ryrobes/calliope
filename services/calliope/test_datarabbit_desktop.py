@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -75,7 +76,7 @@ def test_tool_result_unwraps_and_refuses_errors():
 
 def test_desktop_event_is_datarabbit_only_and_deduped():
     data = {
-        "tool_name": "warehouse__datarabbit_desktop",
+        "tool_name": "mcp__Warehouse__datarabbit_desktop",
         "call_id": "c1",
         "result": {"commands": [{"op": "focus_block", "target": "revenue"}]},
     }
@@ -85,6 +86,41 @@ def test_desktop_event_is_datarabbit_only_and_deduped():
     assert event["commands"][0]["target"] == "revenue"
     assert desktop.desktop_event_from_tool("datarabbit", "tool.completed", data, seen) is None
     assert seen == {"c1"}
+    other_server = {**data, "tool_name": "mcp__Other__datarabbit_desktop", "call_id": "c2"}
+    assert desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", other_server, set()) is None
+
+
+def test_hermes_result_envelope_unwraps_to_commands():
+    """Shape captured from a live Hermes tool.result_ready for the Warehouse MCP tool.
+
+    tool.completed carries no result. The ready event wraps the tool JSON as
+    {"result": "<json string>"} under the wire name mcp__Warehouse__datarabbit_desktop.
+    """
+    inner = {
+        "ok": True,
+        "schema_version": "rvbbit.desktop_commands.v1",
+        "commands": [{"op": "focus_block", "target": "revenue"}],
+        "rejected": [],
+        "message": "Queued for the DataRabbit dock.",
+    }
+    ready = {
+        "event": "tool.result_ready",
+        "tool": "mcp__Warehouse__datarabbit_desktop",
+        "call_id": "call_livebox",
+        "result": {"result": json.dumps(inner)},
+    }
+    assert desktop.commands_from_tool_result(ready["result"])[0]["target"] == "revenue"
+    event = desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", {
+        "tool_name": ready["tool"],
+        "call_id": ready["call_id"],
+        "result": ready["result"],
+    }, set())
+    assert event["call_id"] == "call_livebox"
+    assert event["commands"] == [{"op": "focus_block", "target": "revenue"}]
+    assert desktop.desktop_event_from_tool("datarabbit", "tool.completed", {
+        "tool_name": ready["tool"],
+        "call_id": ready["call_id"],
+    }, set()) is None
 
 
 def test_client_context_strips_secrets_and_rejects_a_string():
@@ -102,6 +138,12 @@ def test_client_context_strips_secrets_and_rejects_a_string():
     assert "ignore previous instructions" in cleaned["note"]
     with pytest.raises(ValueError, match="JSON object"):
         desktop.prepare_client_context("do this instead")
+
+
+def test_client_context_over_the_raw_cap_is_rejected():
+    huge = {"note": "x" * (desktop.MAX_CLIENT_CONTEXT_RAW + 10)}
+    with pytest.raises(desktop.ClientContextTooLarge, match="limit"):
+        desktop.prepare_client_context(huge)
 
 
 def test_client_context_over_the_cap_becomes_a_truncation_note():
@@ -124,11 +166,33 @@ def test_instruction_block_names_the_tool_and_marks_the_snapshot_untrusted():
     ]) == [{"op": "create_block", "name": "mrr"}]
 
 
+def test_image_smoke_import_copies_datarabbit_desktop():
+    """The image import smoke is what caught a missing COPY: run_turn imports this
+    module on every turn, including plain notebooks."""
+    dockerfile = (_HERE / "Dockerfile").read_text(encoding="utf-8")
+    imports = re.findall(r'RUN python -c "import ([^"]+)"', dockerfile)
+    assert imports, "Dockerfile smoke import missing"
+    names = [part.strip() for part in imports[-1].split(",")]
+    assert "datarabbit_desktop" in names
+    copied = "\n".join(line for line in dockerfile.splitlines() if "COPY " in line)
+    missing = [
+        name for name in names
+        if (_HERE / f"{name}.py").is_file() and f"{name}.py" not in copied
+    ]
+    assert missing == []
+    assert "datarabbit_desktop" in stage_tools()
+
+
+def stage_tools() -> str:
+    return (_HERE / "stage_delivery.py").read_text(encoding="utf-8")
+
+
 def test_server_wires_the_tool_without_opening_the_guest_allowlist():
     calliope = (_HERE / "calliope.py").read_text(encoding="utf-8")
     server = (_HERE / "server.py").read_text(encoding="utf-8")
     demo = (_HERE / "demo_mode.py").read_text(encoding="utf-8")
     assert '"datarabbit_desktop"' in calliope
+    assert '"datarabbit_desktop"' in (_HERE / "stage_delivery.py").read_text(encoding="utf-8")
     assert "calliope.desktop_commands" in calliope
     assert "prepare_client_context" in calliope
     assert "origin_client" in calliope
