@@ -14,6 +14,23 @@ import {
   parseSseBuffer,
   reduceTurnEvent,
 } from "../src/lib/desktop/calliope-turn.ts"
+import {
+  activeTurnToReattach,
+  claimDesktopCall,
+  closeDockWindow,
+  createClaimStore,
+  desktopCallKey,
+  emptyDockWindows,
+  enqueueApply,
+  focusDockWindow,
+  markDockActivity,
+  normalizeDockWindows,
+  openDockWindow,
+  retitleDockWindows,
+  sessionEventIsActivity,
+  unreadAfterRefresh,
+  withMigratedPrimary,
+} from "../src/lib/desktop/calliope-windows.ts"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repo = path.resolve(here, "../..")
@@ -137,6 +154,89 @@ test("the client names every browser turn event and every durable server event",
   assert.match(server, /calliope\.desktop_commands/)
   assert.match(server, /client_context/)
   assert.match(server, /origin_client/)
+})
+
+function callieWindow(id, agentKey = "calliope", title = "Callie") {
+  return { id, kind: "callie", agentKey, title, rect: null }
+}
+
+test("two windows apply one desktop call once, including after a refresh", () => {
+  const raw = 'event: calliope.desktop_commands\ndata: {"call_id":"desk-1","commands":[{"op":"focus_block","target":"revenue"}]}\n\n'
+  const frame = parseSseBuffer(raw).frames[0]
+  const left = reduceTurnEvent(emptyTurnStreamState(), frame)
+  const right = reduceTurnEvent(emptyTurnStreamState(), frame)
+  const store = createClaimStore()
+  const applied = []
+  for (const batch of [...left.commandBatches, ...right.commandBatches]) {
+    const key = desktopCallKey(batch.callId, batch.commands)
+    if (claimDesktopCall(key, store)) applied.push(key)
+  }
+  assert.deepEqual(applied, ["desk-1"])
+  const afterRefresh = createClaimStore(store.ids())
+  assert.equal(claimDesktopCall("desk-1", afterRefresh), false)
+  assert.equal(claimDesktopCall(desktopCallKey("", [{ op: "open_panel", panel: "sql" }]), afterRefresh), true)
+  assert.equal(claimDesktopCall(desktopCallKey("", [{ op: "open_panel", panel: "sql" }]), afterRefresh), false)
+})
+
+test("open windows, unread, and a mid-turn reattach survive a refresh", () => {
+  let state = openDockWindow(emptyDockWindows(), callieWindow("s-callie", "calliope", "Callie"))
+  state = openDockWindow(state, callieWindow("s-studio", "dashboard-studio", "Studio"))
+  assert.equal(state.focusedId, "s-studio")
+  assert.equal(state.windows.length, 2)
+  const again = openDockWindow(state, callieWindow("s-callie", "calliope", "Callie"))
+  assert.equal(again.windows.length, 2)
+  assert.equal(again.focusedId, "s-callie")
+
+  const restored = normalizeDockWindows(JSON.parse(JSON.stringify(state)))
+  assert.deepEqual(restored.windows.map((window) => window.id), ["s-callie", "s-studio"])
+  assert.equal(restored.focusedId, "s-studio")
+
+  const baseline = unreadAfterRefresh(restored, [
+    { id: "s-callie", updated_at: "1", active_turn_id: null },
+    { id: "s-studio", updated_at: "1", active_turn_id: "turn-live" },
+  ])
+  assert.deepEqual(baseline.unread, [])
+  const moved = unreadAfterRefresh(baseline, [
+    { id: "s-callie", updated_at: "2", active_turn_id: null },
+    { id: "s-studio", updated_at: "1", active_turn_id: "turn-live" },
+  ])
+  assert.deepEqual(moved.unread, ["s-callie"])
+  assert.deepEqual(unreadAfterRefresh(moved, [
+    { id: "s-callie", updated_at: "2", active_turn_id: null },
+    { id: "s-studio", updated_at: "1", active_turn_id: "turn-live" },
+  ]).unread, ["s-callie"])
+  assert.equal(markDockActivity(moved, "s-studio").unread.length, 1)
+  const focused = focusDockWindow(moved, "s-callie")
+  assert.deepEqual(focused.unread, [])
+  assert.equal(activeTurnToReattach({ active_turn_id: "turn-live", active_turn_client_id: "client-9" }), "client-9")
+  assert.equal(activeTurnToReattach({ active_turn_id: null, active_turn_client_id: "client-9" }), null)
+  assert.equal(sessionEventIsActivity("calliope.sessions.changed"), true)
+  assert.equal(sessionEventIsActivity("calliope.sessions.ready"), false)
+
+  const closed = closeDockWindow(focused, "s-studio")
+  assert.deepEqual(closed.windows.map((window) => window.id), ["s-callie"])
+  const migrated = withMigratedPrimary(emptyDockWindows(), "s-callie", { x: 12, y: 40, width: 440, height: 640 })
+  assert.equal(migrated.windows[0].rect.x, 12)
+  assert.equal(withMigratedPrimary(migrated, "other", null).windows.length, 1)
+  const titled = retitleDockWindows(migrated, [{ id: "s-callie", title: "DataRabbit · Studio", specialist_key: "dashboard-studio" }])
+  assert.equal(titled.windows[0].title, "DataRabbit · Studio")
+  assert.equal(titled.windows[0].agentKey, "dashboard-studio")
+})
+
+test("canvas applies from several windows run one at a time", async () => {
+  const order = []
+  const first = enqueueApply(async () => {
+    order.push("start-a")
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    order.push("end-a")
+    return "a"
+  })
+  const second = enqueueApply(async () => {
+    order.push("b")
+    return "b"
+  })
+  assert.deepEqual(await Promise.all([first, second]), ["a", "b"])
+  assert.deepEqual(order, ["start-a", "end-a", "b"])
 })
 
 test("desktop ops match the server validator", () => {

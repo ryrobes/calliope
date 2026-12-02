@@ -339,6 +339,15 @@ def commands_from_tool_result(result: Any) -> list[dict[str, Any]]:
     return commands if isinstance(commands, list) else []
 
 
+def desktop_origin_allowed(origin_client: Any) -> bool:
+    """Any Hermes profile may drive the canvas when the session is DataRabbit's.
+
+    Callie and a specialist are the same gate. A Calliope notebook is not,
+    even if that notebook's profile is one the dock can also open.
+    """
+    return str(origin_client or "") == ORIGIN_DATARABBIT
+
+
 def desktop_event_from_tool(
     origin_client: Any,
     event: str,
