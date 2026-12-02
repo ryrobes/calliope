@@ -1209,6 +1209,13 @@ def reconcile(home: Path) -> list[str]:
                 "retain_tags": ["calliope-specialist", f"profile:{key}"],
                 "observation_scopes": [f"calliope-specialist:{key}"],
                 "memory_mode": "hybrid",
+                # Plugin 2.0 would otherwise offer Hindsight page tools and copy
+                # MEMORY.md into the bank. Cron auto-recall searches Hermes'
+                # fixed cron notice, including Argus's signal-watch job, so it
+                # stays off; recall and reflect tools still work.
+                "page_tools": False,
+                "mirror_builtin_memory": False,
+                "recall_cron": False,
             }, indent=2) + "\n",
         )
         soul_source = spec_root / "SOUL.md"

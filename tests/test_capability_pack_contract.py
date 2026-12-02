@@ -831,9 +831,21 @@ def test_calliope_compose_is_a_pinned_hosted_full_stack():
     assert "sha256:6bece0644e29a347e5ae17db43c36938c86f171c6f5e0cef18aa2075d331f3a3" in hermes_dockerfile
     assert "hermes-runs-session-history.patch" not in hermes_dockerfile
     assert "gateway/platforms/api_server_runs.py" in hermes_dockerfile
+    # Hindsight plugin 2.0 is vendored into the image; the base image's copy is removed
+    # even when a later Hermes base no longer ships one.
+    assert "rm -rf /opt/hermes/plugins/memory/hindsight" in hermes_dockerfile
+    assert "0aca9f80ec87237756c445ac27bf9e5affdc67fe" in hermes_dockerfile
+    assert "hindsight-client==1.2.1" in hermes_dockerfile or "hindsight-plugin-requirements.txt" in hermes_dockerfile
+    assert "hindsight-client==1.2.1" in (
+        ROOT / "docker" / "calliope" / "hindsight-plugin-requirements.txt"
+    ).read_text(encoding="utf-8")
+    assert "hindsight-embed==1.2.1" in (
+        ROOT / "docker" / "calliope" / "hindsight-plugin-requirements.txt"
+    ).read_text(encoding="utf-8")
     # Hindsight reads the person's words and recalls only what everyone present could see.
     assert "apply-hermes-memory-scope.py" in hermes_dockerfile
     assert "test-hermes-memory-scope.py" in hermes_dockerfile
+    assert "bootstrap-hindsight-mission.py" in hermes_dockerfile
 
     web_check = ROOT / "docker" / "calliope" / "bin" / "calliope-web-check"
     assert web_check.is_file()
@@ -892,6 +904,16 @@ def test_calliope_compose_is_a_pinned_hosted_full_stack():
     # Under Hermes' 10K-char prefetch spill; the block is replayed with history.
     assert hindsight_seed["recall_max_tokens"] == 1000
     assert '("recall_max_tokens", 1000)' in seed_hook
+    # Plugin 2.0 defaults page tools and builtin-memory mirroring on. Calliope
+    # keeps both off. Cron auto-recall searches Hermes' fixed cron notice
+    # (including signal-watch), so it stays off; the recall tools still work.
+    assert hindsight_seed["page_tools"] is False
+    assert hindsight_seed["mirror_builtin_memory"] is False
+    assert hindsight_seed["recall_cron"] is False
+    assert '("page_tools", False)' in seed_hook
+    assert '("mirror_builtin_memory", False)' in seed_hook
+    assert '("recall_cron", False)' in seed_hook
+    assert "bootstrap-hindsight-mission.py" in seed_hook
     for skill_name in (
         "calliope-hosted-setup",
         "calliope-hosted-operations",

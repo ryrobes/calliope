@@ -201,6 +201,11 @@ back means restoring that dump into a fresh database, not just switching
 its build. The full-product upgrade rehearsal is still outstanding; do not treat
 this release as a supported production upgrade until that rehearsal is done.
 
+Calliope 1.3 replaces the Hermes image's bundled Hindsight plugin with plugin 2.0
+and does not delete existing Hindsight bank data. The server image stays on 1.2.1.
+See [Hindsight memory](../docs/HINDSIGHT_MEMORY.md) for the memory behavior and the
+manual steps for an install that is already running.
+
 1.2.0 publishes the Python and MCP runtimes as `calliope-python-runtime` and
 `calliope-mcp-gateway`. Warren still names those containers
 `rvbbit-python-runtime` and `rvbbit-mcp-gateway`, from the capability names

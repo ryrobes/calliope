@@ -38,13 +38,20 @@ try:
         config = json.load(handle)
 except (OSError, ValueError):
     sys.exit(0)
-added = {key: value for key, value in (("recall_sync", True), ("recall_max_tokens", 1000))
-         if isinstance(config, dict) and key not in config}
+added = {key: value for key, value in (
+    ("recall_sync", True),
+    ("recall_max_tokens", 1000),
+    # Plugin 2.0 turns page tools and builtin-memory mirroring on, and turns
+    # cron auto-recall off. Fill only keys this file does not already set.
+    ("page_tools", False),
+    ("mirror_builtin_memory", False),
+    ("recall_cron", False),
+) if isinstance(config, dict) and key not in config}
 if added:
     config.update(added)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(config, indent=2) + "\n")
-    print("[calliope] Hindsight recall now runs with each turn: " + ", ".join(sorted(added)))
+    print("[calliope] Hindsight config gained: " + ", ".join(sorted(added)))
 PY
 
 soul_path="${hermes_home}/SOUL.md"
@@ -128,3 +135,10 @@ seed_skill calliope-native-apps
 # script read the previous boot's cache).
 /opt/hermes/.venv/bin/python /opt/hermes/calliope/reconcile-hermes-config.py \
     "${hermes_home}/config.yaml"
+
+# Plugin 2.0 does not send a retain mission. Set it on each bank once, after
+# specialist profiles exist. A mission already stored is left alone, and bank
+# contents are not modified. Hindsight may still be opening its port; the
+# script retries, then lets boot continue so a slow memory server cannot wedge Hermes.
+/opt/hermes/.venv/bin/python /opt/hermes/calliope/bootstrap-hindsight-mission.py || \
+    echo "[calliope] Hindsight retain mission bootstrap did not finish; bank data was not modified"

@@ -348,13 +348,76 @@ RUN --mount=type=bind,source=docker/calliope,target=/run/calliope-build,readonly
     && python -m compileall -q /opt/hermes/gateway/calliope_runaway_tool_arguments.py \
     && cd /opt/hermes && python /tmp/test-hermes-runaway-tool-arguments.py \
     && rm /tmp/apply-hermes-runaway-tool-arguments.py /tmp/test-hermes-runaway-tool-arguments.py
+# Hindsight's Hermes plugin is ours, not the base image's. Hermes 0.21.4 still
+# ships plugin 1.0.0 (hindsight-client 0.6.1); later bases remove that directory.
+# Always replace it with the vendored 2.0.0 tree (commit 0aca9f80) so a base
+# bump does not depend on a bundled plugin. Nothing here is fetched on a
+# customer machine: the sources are in the build context and the client wheels
+# are installed into the image venv.
+RUN rm -rf /opt/hermes/plugins/memory/hindsight
+COPY docker/calliope/hermes-plugins/hindsight/ /opt/hermes/plugins/memory/hindsight/
+COPY docker/calliope/hindsight-plugin-requirements.txt /tmp/hindsight-plugin-requirements.txt
+RUN python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+root = Path("/opt/hermes/plugins/memory/hindsight")
+meta = json.loads((root / "source.json").read_text(encoding="utf-8"))
+if meta.get("commit") != "0aca9f80ec87237756c445ac27bf9e5affdc67fe":
+    raise SystemExit("unexpected Hindsight plugin pin: " + str(meta.get("commit")))
+for name, digest in meta["sha256"].items():
+    got = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    if got != digest:
+        raise SystemExit(f"Hindsight plugin checksum mismatch: {name}")
+print("hindsight hermes plugin", meta["version"], meta["commit"][:12])
+PY
+# Keep Hermes' already-installed pins. hindsight-client 1.2.1 and hindsight-embed
+# 1.2.1 match the 1.2.1 server. A conflict with those pins fails the build.
+RUN /opt/hermes/.venv/bin/python - <<'PY'
+import importlib.metadata
+from pathlib import Path
+keep = {
+    "aiohttp", "pydantic", "rich", "requests", "urllib3", "packaging", "yarl",
+    "multidict", "python-dateutil", "typing-extensions", "idna", "propcache",
+    "certifi", "aiohttp-retry",
+}
+lines = []
+for dist in importlib.metadata.distributions():
+    name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+    if name in keep:
+        lines.append(f"{name}=={dist.version}")
+Path("/tmp/hermes-pins.txt").write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8")
+print("constrained", ", ".join(sorted(lines)))
+PY
+RUN uv pip install --python /opt/hermes/.venv/bin/python --no-cache \
+        --constraint /tmp/hermes-pins.txt \
+        -r /tmp/hindsight-plugin-requirements.txt \
+    && /opt/hermes/.venv/bin/python - <<'PY' \
+    && rm /tmp/hindsight-plugin-requirements.txt /tmp/hermes-pins.txt
+from importlib.metadata import version
+from hindsight_client_api.models.mental_model_trigger_input_tag_groups_inner import (
+    MentalModelTriggerInputTagGroupsInner,
+)
+assert version("hindsight-client") == "1.2.1", version("hindsight-client")
+assert version("hindsight-embed") == "1.2.1", version("hindsight-embed")
+# Client 0.6.1 raised ModuleNotFoundError for every tag_groups call. 1.2.1 parses
+# the NOT group plugin 2.0 and Calliope both send.
+MentalModelTriggerInputTagGroupsInner.from_dict(
+    {"not": {"tags": ["calliope:sensitive"], "match": "any_strict"}}
+)
+print("hindsight client", version("hindsight-client"), "embed", version("hindsight-embed"))
+PY
+
 # Hindsight reads and writes what the person said, not Calliope's per-turn context,
 # and recall only returns memories everyone in the conversation could see.
+# The retain mission is set once at boot (bootstrap-hindsight-mission.py), not
+# on the retain path. Anchors that do not match fail the build.
 COPY docker/calliope/hermes-memory-scope.py /opt/hermes/gateway/calliope_memory_scope.py
+COPY docker/calliope/bootstrap-hindsight-mission.py /opt/hermes/calliope/bootstrap-hindsight-mission.py
 RUN --mount=type=bind,source=docker/calliope,target=/run/calliope-build,readonly \
     cp /run/calliope-build/apply-hermes-memory-scope.py /run/calliope-build/test-hermes-memory-scope.py /tmp/ \
     && python /tmp/apply-hermes-memory-scope.py \
     && python -m compileall -q /opt/hermes/gateway/calliope_memory_scope.py \
+       /opt/hermes/calliope/bootstrap-hindsight-mission.py \
        /opt/hermes/gateway/platforms/api_server_runs.py /opt/hermes/agent/memory_manager.py \
        /opt/hermes/plugins/memory/hindsight/__init__.py \
     && cd /opt/hermes && python /tmp/test-hermes-memory-scope.py \

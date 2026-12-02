@@ -6,7 +6,7 @@ Three layers have separate jobs and triggers:
 | --- | --- | --- |
 | Working context | Current request, recent conversation, compact findings and recovery IDs | Every model call; existing pressure/idle compaction policy |
 | Session context | Original conversation, tool arguments, results and searchable chunks | Index after durable writes; retrieve when the agent needs earlier evidence |
-| Long-term memory | Existing Hindsight/business memory and durable lessons | Existing lifecycle and explicit recall; no automatic promotion of session chunks |
+| Long-term memory | Hindsight/business memory and durable lessons. Calliope 1.3 bakes Hindsight's Hermes plugin 2.0 and keeps audience scoping; see [Hindsight memory](HINDSIGHT_MEMORY.md). | Existing lifecycle and explicit recall; no automatic promotion of session chunks |
 
 `session_context` is bound by the running agent to its native session ID and
 profile's existing SessionDB. The model cannot override session, profile, agent,

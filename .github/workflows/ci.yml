@@ -23,11 +23,11 @@ jobs:
 
       - name: Validate Python and packaging contracts
         run: |
-          pip install -q pytest pyyaml "psycopg[binary]"
+          pip install -q pytest pyyaml pydantic "psycopg[binary]"
           python -m py_compile \
             scripts/release/bump-version.py \
             scripts/release/bump-calliope-version.py
-          pytest -q tests/test_capability_pack_contract.py tests/test_schema_baseline_roles.py
+          pytest -q tests/test_capability_pack_contract.py tests/test_schema_baseline_roles.py tests/test_hindsight_memory_scope.py
 
       - name: Validate hosted Compose
         env:

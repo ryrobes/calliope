@@ -1,5 +1,9 @@
 """Build-time gate for the Calliope memory scope (apply-hermes-memory-scope.py).
-Runs inside the image with cwd /opt/hermes and the Hermes venv python."""
+
+Runs inside the image with cwd /opt/hermes and the Hermes venv python. The
+plugin under test is Hindsight's Hermes plugin 2.0, already patched.
+"""
+import asyncio
 import inspect
 import os
 import sys
@@ -14,6 +18,7 @@ from agent.memory_manager import MemoryManager  # noqa: E402
 import plugins.memory.hindsight as hindsight  # noqa: E402
 
 ALICE, BOB = "person:alice@example.test", "person:bob@example.test"
+PLUGIN = "/opt/hermes/plugins/memory/hindsight/__init__.py"
 
 # -- request field ----------------------------------------------------------
 assert scope.parse(None) is None and scope.parse("text") is None and scope.parse({}) is None
@@ -27,8 +32,6 @@ assert "audience" not in (scope.parse({"text": "x", "audience": [f"person:{i}@x"
 room = {"text": "hi", "audience": [ALICE, BOB]}
 assert scope.retain_tags(room) == [scope.SCOPED_TAG, ALICE, BOB]
 assert scope.retain_tags({"text": "hi"}) == [] and scope.retain_tags(None) == []
-# Shared memory is the default: one memory per agent, every conversation, except
-# that a sensitive memory stays with the people who could see it.
 insensitive = {"not": {"tags": [scope.SENSITIVE_TAG], "match": "any_strict"}}
 shared_room = [{"or": [insensitive, {"tags": [ALICE, BOB], "match": "all_strict"}]}]
 os.environ.pop("CALLIOPE_MEMORY_SCOPE", None)
@@ -36,7 +39,7 @@ assert scope.recall_tag_groups(room) == shared_room and scope.recall_tag_groups(
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "shared"
 assert scope.recall_tag_groups(room) == shared_room
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "private"  # unknown values fail closed
-assert scope.recall_tag_groups(room) is not None
+assert scope.recall_tag_groups(room) != shared_room
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "audience"
 unscoped = {"not": {"tags": [scope.SCOPED_TAG], "match": "any_strict"}}
 assert scope.recall_tag_groups(None) == [unscoped]
@@ -45,6 +48,18 @@ assert scope.recall_tag_groups(room) == [{"or": [
     {"tags": [ALICE, BOB], "match": "all_strict"}]}]
 assert scope.recall_tag_groups({"audience": [scope.EVERYONE]}) == [{"or": [
     unscoped, {"tags": [scope.EVERYONE], "match": "any_strict"}]}]
+
+# A pure exclusion is the native exclude-tags shape. An audience OR drops a
+# static exclude of only calliope:sensitive so those memories stay visible to
+# the people who could see them, and still ANDs any other static filter.
+os.environ["CALLIOPE_MEMORY_SCOPE"] = "shared"
+body = {}
+scope.apply_calliope_filter(body, None)
+assert body == {"tag_groups": [insensitive]}, body
+body = {"tags": ["pinned"], "tags_match": "all", "tag_groups": [insensitive]}
+scope.apply_calliope_filter(body, room)
+assert "tags" not in body and body["tag_groups"] == [
+    {"tags": ["pinned"], "match": "all"}, *shared_room], body
 
 # -- /v1/runs carries and binds the field -----------------------------------
 assert "calliope_memory" in runs._RunLaunch.__dataclass_fields__
@@ -71,71 +86,50 @@ with scope.bind({"text": "", "audience": [ALICE]}):
 with scope.bind({"audience": [ALICE]}):
     assert MemoryManager._strip_skill_scaffolding(full) == full
 
-# -- the HTTP path the provider uses (the bundled client cannot send tag_groups) --
-import io
-import json
-import urllib.error
-import urllib.request
+plugin_source = open(PLUGIN, encoding="utf-8").read()
+assert "apply_calliope_filter" in plugin_source
+assert "ensure_retain_mission" not in plugin_source
+assert "urllib.request" not in inspect.getsource(scope)
+# Plugin 2.0 recalls on the first message of a session. The patch must leave that path.
+assert "if not self._prefetch_queued:" in plugin_source
+assert "the first turn of a session has no previous turn" in plugin_source
 
-sent, failures = [], [500]
-
-
-class _Reply(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
-def _urlopen(request, timeout):
-    sent.append((request.full_url, json.loads(request.data), request.get_header("Authorization"), timeout))
-    if failures:
-        raise urllib.error.HTTPError(request.full_url, failures.pop(), "rerank upstream", {}, None)
-    return _Reply(json.dumps({"results": [{"text": "kept", "type": "observation", "weird-key": 1}]}).encode())
-
-
-real_urlopen, urllib.request.urlopen = urllib.request.urlopen, _urlopen
-http_provider = SimpleNamespace(_api_url="http://hindsight:8888/", _bank_id="team bank", _api_key="k", _timeout=7)
-got = scope.recall(http_provider, {"bank_id": "team bank", "query": "q", "types": ["observation"],
-                                   "tag_groups": scope.recall_tag_groups(room), "budget": None})
-assert [r.text for r in got] == ["kept"] and len(sent) == 2, sent  # one retry after a 5xx
-url, body, auth, timeout = sent[-1]
-assert url == "http://hindsight:8888/v1/default/banks/team%20bank/memories/recall", url
-assert body == {"query": "q", "types": ["observation"], "tag_groups": scope.recall_tag_groups(room)}, body
-assert auth == "Bearer k" and timeout == 7.0
-failures[:] = [400]
-try:
-    scope.recall(http_provider, {"query": "q"})
-    raise AssertionError("a 4xx must not be retried or swallowed")
-except urllib.error.HTTPError as exc:
-    assert exc.code == 400 and len(sent) == 3, sent
-urllib.request.urlopen = real_urlopen
-
-# -- Hindsight tags writes and filters reads --------------------------------
 calls = []
 
 
-def fake_post(_provider, path, body):
-    calls.append(("recall" if path == "memories/recall" else "reflect", body))
-    return {"results": [{"text": "Priya manages Northwind.", "type": "observation"}], "text": "reflected"}
+class _Client:
+    async def arecall(self, **kwargs):
+        calls.append(("recall", kwargs))
+        return SimpleNamespace(results=[SimpleNamespace(text="Priya manages Northwind.", type="observation")])
+
+    async def areflect(self, **kwargs):
+        calls.append(("reflect", kwargs))
+        return SimpleNamespace(text="reflected")
 
 
-scope._post = fake_post
+def _run(operation, repeatable=True):
+    return asyncio.run(operation(_Client()))
 
 
 def provider():
     p = hindsight.HindsightMemoryProvider()
-    p._bank_id, p._budget, p._recall_max_tokens = "hermes", "mid", 1024
-    p._recall_tags, p._recall_types, p._retain_tags = None, ["observation"], []
+    p._bank_id = p._budget = "hermes"
+    p._budget, p._reflect_budget = "mid", "mid"
+    p._recall_max_tokens = 1024
+    p._recall_tags = p._recall_exclude_tags = p._reflect_tags = None
+    p._recall_types = ["observation"]
+    p._recall_min_scores = None
+    p._retain_tags = []
     p._observation_scopes = None
+    p._run_hindsight_operation = _run
     return p
 
 
+os.environ["CALLIOPE_MEMORY_SCOPE"] = "audience"
 bare = provider()
 assert [r.text for r in bare._recall("q")] == ["Priya manages Northwind."]
-assert calls[-1][1]["tag_groups"] == [unscoped] and calls[-1][1]["types"] == ["observation"], calls[-1]
-assert "bank_id" not in calls[-1][1]
+assert calls[-1][0] == "recall" and calls[-1][1]["tag_groups"] == [unscoped], calls[-1]
+assert calls[-1][1]["types"] == ["observation"] and calls[-1][1]["bank_id"] == "hermes"
 
 p = provider()
 with scope.bind(room):
@@ -143,23 +137,28 @@ with scope.bind(room):
     assert calls[-1][1]["tag_groups"] == scope.recall_tag_groups(room)
     assert p._reflect("q") == "reflected"
     assert calls[-1][0] == "reflect" and calls[-1][1]["tag_groups"] == scope.recall_tag_groups(room)
+    assert "bank_id" in calls[-1][1]
     item = p._build_retain_kwargs("fact", tags=["mine"])
     assert set(item["tags"]) >= {"mine", scope.SCOPED_TAG, ALICE, BOB}, item
-    p._session_id, p._parent_session_id, p._bank_id = "s1", "", "hermes"
+    p._session_id, p._parent_session_id = "s1", ""
     p._retain_async, p._retain_context, p._turn_index = False, None, 0
     p._build_metadata = lambda **_k: {}
-    job = p._make_turn_retain_job(["{}"], document_id="d1", update_mode="append", label="retain", track_ops=False)
+    pending = p._make_turn_retain_job(
+        ["{}"], document_id="d1", update_mode="append", label="retain", track_ops=False)
 
-shipped = []
-p._retain_batch = lambda item, **_k: shipped.append(item)
-writer = threading.Thread(target=job)  # the retain writer runs outside the run's context
+assert set(pending.item["tags"]) >= {"session:s1", scope.SCOPED_TAG, ALICE, BOB}, pending.item
+
+
+def _recall_later():
+    p._recall("q")
+
+
+writer = threading.Thread(target=_recall_later)  # outside the run's context
 writer.start()
 writer.join()
-assert set(shipped[0]["tags"]) >= {"session:s1", scope.SCOPED_TAG, ALICE, BOB}, shipped
-p._recall("q")  # the same per-run provider keeps the scope it learned in the run
 assert calls[-1][1]["tag_groups"] == scope.recall_tag_groups(room)
 
-# Shared: the same run recalls and reflects over everything, still tagging writes.
+# Shared: sensitive memories stay with the people who could see them.
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "shared"
 with scope.bind(room):
     p._recall("q")
@@ -167,8 +166,14 @@ with scope.bind(room):
     p._reflect("q")
     assert calls[-1][0] == "reflect" and calls[-1][1]["tag_groups"] == shared_room
     assert set(p._build_retain_kwargs("fact")["tags"]) >= {scope.SCOPED_TAG, ALICE, BOB}
+p._recall("q")  # no audience in context: the stash from the run still applies
+assert calls[-1][1]["tag_groups"] == shared_room
 
-# -- observations merge across chats (per audience when scoped), not per chat --
+fresh = provider()
+fresh._recall("q")  # a provider that never saw a run excludes sensitive memories
+assert calls[-1][1]["tag_groups"] == [insensitive], calls[-1]
+
+# -- observations: static scopes cannot name this run's people ---------------
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "shared"
 assert scope.observation_scopes(room) == "shared" and scope.observation_scopes(None) is None
 with scope.bind(room):
@@ -180,74 +185,81 @@ with scope.bind(room):
 plain = provider()
 plain._observation_scopes = ["mine"]  # a run without a scope keeps the configured scopes
 assert plain._build_retain_kwargs("fact")["observation_scopes"] == ["mine"]
+
+# -- first message of a session recalls --------------------------------------
 os.environ["CALLIOPE_MEMORY_SCOPE"] = "shared"
+sync = provider()
+sync._recall_sync = True
+sync._prefetch_queued = False
+text = sync.prefetch("any reason not to take amoxicillin?")
+assert "Priya manages Northwind." in text, text
+assert calls[-1][0] == "recall" and calls[-1][1]["query"] == "any reason not to take amoxicillin?"
 
-# -- Hindsight 1.x answers 404 for a bank nothing has been written to yet ----
-import io
-import urllib.error
-import urllib.request
-
-_real_urlopen = urllib.request.urlopen
-opened = []
-
-
-def missing_bank(request, timeout=None):
-    opened.append((request.get_method(), request.full_url))
-    raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b'{"detail":"Bank not found"}'))
-
-
-urllib.request.urlopen = missing_bank
-fresh = provider()
-fresh._bank_id = "never-written"
-assert scope._request(fresh, "POST", "memories/recall", {"query": "q"}) == {}
-assert scope._request(fresh, "POST", "reflect", {"query": "q"}) == {}
-try:
-    scope._request(fresh, "GET", "config")
-    raise AssertionError("a 404 on config must still raise")
-except urllib.error.HTTPError as exc:
-    assert exc.code == 404
-assert opened[-1][1].endswith("/banks/never-written/config"), opened
-urllib.request.urlopen = _real_urlopen
-
-# -- the bank gets its retain mission once per process ----------------------
-sent_requests = []
-
-
-def fake_request(_provider, method, path, body=None):
-    sent_requests.append((method, path, body))
-    return {"config": {"retain_mission": None}} if method == "GET" else {}
-
-
-scope._request = fake_request
-scope.ensure_retain_mission(p)  # p learned the room's scope during its run
-assert sent_requests == [("GET", "config", None),
-                         ("PATCH", "config", {"updates": {"retain_mission": scope.RETAIN_MISSION}})], sent_requests
-scope.ensure_retain_mission(p)
-assert len(sent_requests) == 2  # once per process
-other = provider()
-other._bank_id = "calliope-skeptic"
-scope.ensure_retain_mission(other)  # no Calliope scope and no configured mission: left alone
-assert len(sent_requests) == 2
-named = provider()
-named._bank_id, named._bank_retain_mission = "named", "Keep pricing decisions."
-scope.ensure_retain_mission(named)
-assert sent_requests[-1] == ("PATCH", "config", {"updates": {"retain_mission": "Keep pricing decisions."}})
-assert "ensure_retain_mission(self)" in inspect.getsource(hindsight.HindsightMemoryProvider._make_turn_retain_job)
-
-
-def fake_missing_bank(_provider, method, path, body=None):
-    sent_requests.append((method, path, body))
-    if method == "GET":
-        raise urllib.error.HTTPError("x", 404, "Not Found", {}, io.BytesIO(b"{}"))
-    return {}
-
-
-scope._request = fake_missing_bank
-del sent_requests[:]
 first = provider()
-first._bank_id, first._bank_retain_mission = "brand-new", "Keep pricing decisions."
-scope.ensure_retain_mission(first)  # a fresh install's bank is created, then given its mission
-assert sent_requests == [("GET", "config", None), ("PUT", "", {}),
-                         ("PATCH", "config", {"updates": {"retain_mission": "Keep pricing decisions."}})], sent_requests
+first._recall_sync = False
+first._prefetch_queued = False
+started = []
+
+
+def queue_prefetch(query, session_id=""):
+    started.append(query)
+    first._prefetch_queued = True
+    first._prefetch_result, first._prefetch_count = "penicillin allergy", 1
+
+
+first.queue_prefetch = queue_prefetch
+first._join_prefetch = lambda *args, **kwargs: None
+assert "penicillin allergy" in first.prefetch("first question")
+assert started == ["first question"], started
+started.clear()
+assert first.prefetch("second question") == ""
+assert started == []  # a later turn does not take the first-message path
+
+# retain:false still recalls. The skip lives in MemoryManager.sync_all, asserted above.
+with scope.bind({"text": "the decision", "audience": [ALICE], "retain": False}):
+    assert not scope.retains()
+    sync._recall("the decision")
+    assert calls[-1][1]["query"] == "the decision"
+    assert calls[-1][1]["tag_groups"] == scope.recall_tag_groups({"audience": [ALICE]})
+
+# -- bootstrap mission: create when absent, set when empty, never overwrite ---
+class _Banks:
+    def __init__(self):
+        self.created = []
+        self.updated = []
+        self.deleted = []
+        self.configs = {}
+
+    def get_bank_config(self, bank_id):
+        if bank_id not in self.configs:
+            raise scope.BankMissing(bank_id)
+        return self.configs[bank_id]
+
+    def create_bank(self, bank_id, retain_mission):
+        assert bank_id not in self.configs
+        self.created.append((bank_id, retain_mission))
+        self.configs[bank_id] = {"config": {"retain_mission": retain_mission}}
+
+    def update_bank_config(self, bank_id, retain_mission):
+        self.updated.append((bank_id, retain_mission))
+        self.configs[bank_id] = {"config": {"retain_mission": retain_mission, "kept": True}}
+
+    def delete_bank(self, bank_id):
+        self.deleted.append(bank_id)
+
+
+banks = _Banks()
+assert scope.apply_bank_mission(banks, "hermes", scope.RETAIN_MISSION) == "created"
+assert banks.created == [("hermes", scope.RETAIN_MISSION)] and banks.deleted == []
+assert scope.apply_bank_mission(banks, "hermes", "a different mission") == "kept"
+assert banks.updated == [] and banks.configs["hermes"]["config"]["retain_mission"] == scope.RETAIN_MISSION
+banks.configs["empty"] = {"config": {"retain_mission": "  "}}
+assert scope.apply_bank_mission(banks, "empty", "Keep pricing decisions.") == "set"
+assert banks.updated == [("empty", "Keep pricing decisions.")]
+assert banks.configs["empty"]["config"]["kept"] is True  # other config survives the mission write
+banks.configs["custom"] = {"config": {"retain_mission": "Operator mission."}}
+assert scope.apply_bank_mission(banks, "custom", scope.RETAIN_MISSION) == "kept"
+assert all(item[0] != "custom" for item in banks.updated)
+assert banks.deleted == []
 
 print("calliope memory scope gate: OK")

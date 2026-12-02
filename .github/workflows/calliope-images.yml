@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install PyYAML pytest pglast==7.20 'psycopg[binary]' python-dotenv
+      - run: pip install PyYAML pytest pydantic pglast==7.20 'psycopg[binary]' python-dotenv
       - run: docker pull postgres:16
       - run: docker pull caddy:2-alpine
       - run: docker pull python:3.12-alpine
@@ -44,7 +44,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
           [[ "$version" == "$(cat VERSION)" ]] || { echo 'Release version mismatch' >&2; exit 2; }
           python3 scripts/release/shipping.py check
-          python3 -m pytest -q tests/test_schema_release.py tests/test_shipping_bundle.py tests/test_postgres_tls.py tests/test_reconcile_hermes_config.py tests/test_reconcile_hermes_specialists.py
+          python3 -m pytest -q tests/test_schema_release.py tests/test_shipping_bundle.py tests/test_postgres_tls.py tests/test_reconcile_hermes_config.py tests/test_reconcile_hermes_specialists.py tests/test_hindsight_memory_scope.py
           PYTHONPATH=services/calliope python3 -m pytest -q docker/desktop/test_calliope_desktop.py docker/desktop/test_computer_runtime.py docker/desktop/test_computer_capture.py tests/test_computer_use_release.py
           python3 scripts/release/test-origin.py --report /tmp/calliope-origin-check.json
           echo "version=$version" >> "$GITHUB_OUTPUT"

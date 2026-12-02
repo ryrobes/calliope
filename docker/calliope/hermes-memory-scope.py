@@ -22,13 +22,20 @@ as "facts" and recalled on it.
   the current audience, or it was shared with everyone); memories written
   without the tags stay visible as they always were, and a run without a scope
   sees only those. Any other value is treated as ``audience``.
+
+Plugin 2.0 sends ``tag_groups`` on the native client. A pure exclusion is the
+same NOT group ``recall_exclude_tags`` builds. A per-run OR across people and
+teams is not expressible as exclude-tags, or as ``{user}`` / ``{chat}``
+placeholders, so that case is a tag_groups hook. The retain mission is not
+applied on the retain path; bootstrap sets it on the bank once.
 """
 from __future__ import annotations
 
+import json
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 SCOPED_TAG = "calliope:scoped"
@@ -39,6 +46,10 @@ _MAX_TOKENS = 64
 _MAX_TEXT = 20000
 
 _scope: ContextVar[Optional[dict]] = ContextVar("calliope_memory_scope", default=None)
+
+
+class BankMissing(Exception):
+    """The bank has no config yet. Creating it does not delete memories."""
 
 
 def parse(raw: Any) -> Optional[dict]:
@@ -100,9 +111,13 @@ def scoped_recall() -> bool:
     return os.environ.get("CALLIOPE_MEMORY_SCOPE", "shared").strip().lower() not in ("", "shared")
 
 
-def recall_tag_groups(scope: Optional[dict]) -> Optional[list[dict]]:
+def recall_tag_groups(scope: Optional[dict]) -> list[dict]:
     """The recall filter. Shared memory still keeps sensitive memories to the
-    people who could see them."""
+    people who could see them.
+
+    A single ``not`` group is what plugin 2.0's ``recall_exclude_tags`` encodes.
+    An ``or`` group is the per-run audience case exclude-tags cannot express.
+    """
     audience = (scope or {}).get("audience") or []
     if not scoped_recall():
         insensitive = {"not": {"tags": [SENSITIVE_TAG], "match": "any_strict"}}
@@ -118,101 +133,53 @@ def recall_tag_groups(scope: Optional[dict]) -> Optional[list[dict]]:
     return [{"or": branches}]
 
 
-def _request(provider: Any, method: str, path: str, body: Optional[dict] = None) -> dict:
-    """Call the provider's Hindsight bank with its own URL, key and timeout."""
-    import json
-    import urllib.error
-    import urllib.parse
-    import urllib.request
-
-    base = str(getattr(provider, "_api_url", "") or "").rstrip("/")
-    bank = urllib.parse.quote(str(provider._bank_id), safe="")
-    headers = {"Content-Type": "application/json"}
-    if getattr(provider, "_api_key", None):
-        headers["Authorization"] = f"Bearer {provider._api_key}"
-    request = urllib.request.Request(
-        f"{base}/v1/default/banks/{bank}" + (f"/{path}" if path else ""),
-        data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
-    timeout = float(getattr(provider, "_timeout", 0) or 30)
-    for attempt in (1, 2):
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read() or b"{}")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404 and method == "POST" and path in ("memories/recall", "reflect"):
-                return {}  # Hindsight 1.x answers 404 for a bank nothing has been written to yet
-            # Hindsight fails the whole recall when its reranker's upstream
-            # does; one quick retry rides out a dropped connection.
-            if attempt == 2 or exc.code < 500:
-                raise
-        except urllib.error.URLError:
-            if attempt == 2:
-                raise
-    return {}
+def _sensitive_only_exclude(group: Any) -> bool:
+    inner = group.get("not") if isinstance(group, dict) else None
+    return (
+        isinstance(inner, dict)
+        and inner.get("tags") == [SENSITIVE_TAG]
+        and inner.get("match") == "any_strict"
+        and set(inner) <= {"tags", "match"}
+    )
 
 
-# hindsight-client 0.6.1 cannot send tag_groups (it imports a model module the
-# package does not ship), so filtered recall and reflect go over HTTP directly.
-def _post(provider: Any, path: str, body: dict) -> dict:
-    return _request(provider, "POST", path, body)
+def apply_calliope_filter(kwargs: dict, scope: Optional[dict]) -> None:
+    """Fold this run's filter into a native recall or reflect body.
 
-
-def recall(provider: Any, kwargs: dict) -> list:
-    body = {key: value for key, value in kwargs.items() if key != "bank_id" and value is not None}
-    results = _post(provider, "memories/recall", body).get("results") or []
-    return [SimpleNamespace(**{k: v for k, v in item.items() if k.isidentifier()})
-            for item in results if isinstance(item, dict)]
-
-
-def reflect(provider: Any, body: dict) -> Optional[str]:
-    return _post(provider, "reflect", {k: v for k, v in body.items() if v is not None}).get("text")
+    Plugin 2.0 already turns static ``recall_exclude_tags`` into a NOT group
+    and sends ``tag_groups`` on ``client.arecall`` / ``client.areflect``. A
+    pure exclusion from this run uses that same shape. An audience is an OR
+    across the people and teams in the room; exclude-tags cannot say that, so
+    the hook adds one tag_groups entry. The server ANDs top-level groups and
+    rejects ``tags`` together with ``tag_groups``. A static exclude of only
+    ``calliope:sensitive`` is dropped when the OR already re-includes those
+    memories for the people who could see them — ANDing it would hide them
+    from that audience.
+    """
+    groups = recall_tag_groups(scope)
+    if not groups:
+        return
+    static = list(kwargs.pop("tag_groups", None) or [])
+    if "tags" in kwargs:
+        static.insert(0, {"tags": kwargs.pop("tags"), "match": kwargs.pop("tags_match", "any")})
+    if any(isinstance(group, dict) and "or" in group for group in groups):
+        static = [group for group in static if not _sensitive_only_exclude(group)]
+    kwargs["tag_groups"] = [*static, *groups]
 
 
 def observation_scopes(scope: Optional[dict]) -> Any:
-    """Where Hindsight merges a new memory into observations. Its default merges
-    within the memory's whole tag set, and every memory carries its chat's
-    session tag, so the same fact became one observation per chat. Shared
-    memory merges across the bank; scoped memory merges per audience."""
+    """Where Hindsight merges a new memory into observations.
+
+    Plugin 2.0 defaults observation consolidation to ``shared`` and can fill
+    ``{user}`` and ``{chat}`` placeholders, but neither names the people and
+    teams in this run. Shared memory keeps the bank-wide merge. Audience
+    memory merges per audience. A run without an audience keeps the configured
+    scopes (a specialist's static scope, for example).
+    """
     audience = (scope or {}).get("audience") or []
     if not audience:
         return None
     return [[SCOPED_TAG, *audience]] if scoped_recall() else "shared"
-
-
-RETAIN_MISSION = (
-    "Record durable facts about the business, its data, its people, and their decisions, "
-    "preferences and plans, and note who stated each one, even when the data may disagree. "
-    "Record what the assistant built or found for people. Skip what the assistant says about "
-    "its own memory, knowledge or uncertainty (for example that it does not know something or "
-    "that its notes conflict), facts the assistant only repeated from memory or earlier context, "
-    "and instructions about tools, formatting or how the assistant should work."
-)
-_missions_applied: set = set()
-
-
-def ensure_retain_mission(provider: Any) -> None:
-    """Give the bank its retain mission once per process; Hindsight's extractor
-    reads it on every retain. The upstream provider reads ``bank_retain_mission``
-    but never sends it. A Calliope chat bank gets RETAIN_MISSION unless its
-    config names one; other banks are left alone."""
-    mission = getattr(provider, "_bank_retain_mission", None) or (
-        RETAIN_MISSION if provider_scope(provider) else None)
-    key = (str(getattr(provider, "_api_url", "")), str(provider._bank_id), mission)
-    if not mission or key in _missions_applied:
-        return
-    import urllib.error
-
-    try:
-        current = ((_request(provider, "GET", "config") or {}).get("config") or {}).get("retain_mission")
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-        # Hindsight 1.x answers 404 for a bank nothing has been written to yet.
-        _request(provider, "PUT", "", {})
-        current = None
-    if current != mission:
-        _request(provider, "PATCH", "config", {"updates": {"retain_mission": mission}})
-    _missions_applied.add(key)
 
 
 def provider_scope(provider: Any) -> Optional[dict]:
@@ -226,3 +193,85 @@ def provider_scope(provider: Any) -> Optional[dict]:
             pass
         return scope
     return getattr(provider, "_calliope_memory_scope", None)
+
+
+RETAIN_MISSION = (
+    "Record durable facts about the business, its data, its people, and their decisions, "
+    "preferences and plans, and note who stated each one, even when the data may disagree. "
+    "Record what the assistant built or found for people. Skip what the assistant says about "
+    "its own memory, knowledge or uncertainty (for example that it does not know something or "
+    "that its notes conflict), facts the assistant only repeated from memory or earlier context, "
+    "and instructions about tools, formatting or how the assistant should work."
+)
+
+
+def bootstrap_action(config: Optional[dict]) -> str:
+    """What bootstrap should do with one bank's retain mission.
+
+    ``create`` — no bank yet. Creating an empty bank does not delete memories.
+    ``set`` — the bank exists and ``retain_mission`` is empty.
+    ``kept`` — a mission is already stored, including one that differs from the
+    text this image would write. Bootstrap does not overwrite it and does not
+    delete or rewrite memories.
+    """
+    if config is None:
+        return "create"
+    current = (config.get("config") or {}).get("retain_mission")
+    if isinstance(current, str) and current.strip():
+        return "kept"
+    return "set"
+
+
+def apply_bank_mission(client: Any, bank_id: str, mission: str) -> str:
+    """Apply ``mission`` once. Returns ``created``, ``set`` or ``kept``.
+
+    The client must offer ``get_bank_config``, ``create_bank`` and
+    ``update_bank_config``. A missing bank raises :class:`BankMissing` from
+    ``get_bank_config``. This never deletes a bank or its memories; ``create_bank``
+    runs only when the bank is absent, and ``update_bank_config`` sends only
+    ``retain_mission`` when that field is empty.
+    """
+    try:
+        config = client.get_bank_config(bank_id)
+    except BankMissing:
+        client.create_bank(bank_id, retain_mission=mission)
+        return "created"
+    if bootstrap_action(config) == "kept":
+        return "kept"
+    client.update_bank_config(bank_id, retain_mission=mission)
+    return "set"
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def bootstrap_banks(home: Path) -> list[tuple[str, str]]:
+    """Banks whose retain mission bootstrap may set, in apply order.
+
+    The coordinator bank (``hindsight/config.json``, default ``hermes``) gets
+    :data:`RETAIN_MISSION`. Each specialist profile that names ``bank_mission``
+    gets that text on its own bank. Plugin 2.0 reads ``bank_mission`` and never
+    sends it; bootstrap is the one write. A repeated bank id keeps the first
+    mission.
+    """
+    config = _read_json(Path(home) / "hindsight" / "config.json")
+    bank = str(config.get("bank_id") or "hermes").strip() or "hermes"
+    found = [(bank, RETAIN_MISSION)]
+    seen = {bank}
+    profiles = Path(home) / "profiles"
+    if not profiles.is_dir():
+        return found
+    for path in sorted(profiles.glob("*/hindsight/config.json")):
+        profile = _read_json(path)
+        bank_id = str(profile.get("bank_id") or "").strip()
+        mission = str(profile.get("bank_mission") or "").strip()
+        if not bank_id or not mission or bank_id in seen:
+            continue
+        found.append((bank_id, mission))
+        seen.add(bank_id)
+    return found

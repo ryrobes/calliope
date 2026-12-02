@@ -1,0 +1,10 @@
+# Plugin 2.0 declares hindsight-client>=0.10.1,<2 and hindsight-embed>=0.10.3,<2.
+# Pin the 1.2.1 line so the client matches the Hindsight server this image talks
+# to (ghcr.io/vectorize-io/hindsight-api:1.2.1-slim). 1.3.0 is a server bump, not
+# a client-only swap. aiohttp-retry is the client's only extra runtime dependency
+# that Hermes does not already ship. python-dateutil stays on 2.x: 4.0 is a new
+# major the client does not require.
+hindsight-client==1.2.1
+hindsight-embed==1.2.1
+aiohttp-retry==2.9.1
+python-dateutil>=2.8.2,<3

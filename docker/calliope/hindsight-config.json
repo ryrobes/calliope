@@ -9,5 +9,8 @@
   "recall_max_tokens": 1000,
   "auto_retain": true,
   "retain_async": true,
-  "memory_mode": "hybrid"
+  "memory_mode": "hybrid",
+  "page_tools": false,
+  "mirror_builtin_memory": false,
+  "recall_cron": false
 }
