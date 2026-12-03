@@ -127,24 +127,36 @@ def test_cost_brakes_use_the_approved_defaults_and_are_configurable(monkeypatch)
     assert collab.max_rounds_per_thread() == 64
 
 
-def test_request_cost_sums_one_human_request():
+def test_request_cost_uses_reported_or_catalog_prices_and_not_a_flat_rate():
     rows = [
         {"root_turn_id": "turn-a", "specialist_key": "signal-watch",
-         "usage": {"input_tokens": 1000, "output_tokens": 500}},
+         "usage": {"input_tokens": 1000, "output_tokens": 500, "cost_usd": 1.25}},
         {"root_turn_id": "turn-a", "specialist_key": "signal-watch",
-         "usage": {"prompt_tokens": 1000, "completion_tokens": 500}},
+         "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000},
+         "input_per_mtok": 5.0, "output_per_mtok": 15.0},
         {"root_turn_id": "turn-b", "specialist_key": "dashboard-studio",
          "usage": {"input_tokens": 9_000_000, "output_tokens": 9_000_000}},
     ]
     cost = collab.request_cost(rows, "turn-a")
-    assert cost["input_tokens"] == 2000
-    assert cost["output_tokens"] == 1000
-    assert cost["tokens"] == 3000
+    assert cost["input_tokens"] == 1_001_000
+    assert cost["output_tokens"] == 1_000_500
     assert cost["agents"] == 1
-    assert cost["usd"] == round((2000 * 0.15 + 1000 * 0.60) / 1_000_000, 4)
-    whole = collab.request_cost(rows, "")
-    assert whole["agents"] == 2
-    assert whole["tokens"] > cost["tokens"]
+    # 1.25 reported plus 5 + 15 from the catalog rate. Not the old $0.15/$0.60 flat.
+    assert cost["usd"] == round(1.25 + 20.0, 6)
+    assert cost["estimate"] is True
+    assert cost["cost_source"] == "estimate"
+    unpriced = collab.request_cost([rows[2]], "turn-b")
+    assert unpriced["usd"] is None
+    assert unpriced["cost_source"] == "unavailable"
+    catalog = collab.price_usage(
+        {"input_tokens": 1_000_000, "output_tokens": 0, "model": "openai/gpt-6.1-sol"},
+        prompt_per_token=0.000005,
+        completion_per_token=0.000015,
+    )
+    assert catalog["source"] == "openrouter_catalog"
+    assert catalog["usd"] == 5.0
+    reported = collab.price_usage({"input_tokens": 10, "cost": {"usd": 0.42}})
+    assert reported == {"usd": 0.42, "source": "reported", "estimate": False}
 
 
 def test_direct_pane_specialists_cannot_delegate():
@@ -201,6 +213,57 @@ def test_image_copies_the_collab_module():
     dockerfile = (_HERE / "Dockerfile").read_text(encoding="utf-8")
     assert "datarabbit_collab.py" in dockerfile
     assert "datarabbit_collab" in dockerfile.split("import server, calliope", 1)[-1][:800]
+
+
+def test_specialist_message_kinds_the_server_writes_are_allowed():
+    """0302's check rejected desktop_commands and failed the specialist round.
+
+    The published migration stays immutable. Server startup replaces the check
+    so a 1.4.0 database accepts the new kind without a postgres image rebuild.
+    Every kind string the server inserts has to be in that replacement check.
+    """
+    import re
+    migration = (_HERE.parents[1] / "crates/pg_rvbbit/sql/migrations/0302_calliope_specialists.sql").read_text(encoding="utf-8")
+    calliope = (_HERE / "calliope.py").read_text(encoding="utf-8")
+    server = (_HERE / "server.py").read_text(encoding="utf-8")
+    followups = (_HERE / "specialist_followups.py").read_text(encoding="utf-8")
+    startup = calliope.split("calliope_specialist_messages_kind_check", 1)[1].split("END", 1)[0]
+    allowed = set(re.findall(r"'([a-z_]+)'", startup))
+    assert "desktop_commands" in allowed
+    assert "DROP CONSTRAINT IF EXISTS calliope_specialist_messages_kind_check" in calliope
+    written = set(re.findall(
+        r'append_message,\s*"[^"]+",\s*"([a-z_]+)"',
+        server,
+    ))
+    written |= set(re.findall(r'"(tool_completed|tool_failed)"', server))
+    written |= set(re.findall(r"'calliope','([a-z_]+)'", server + followups))
+    written |= set(re.findall(
+        r'_append_specialist_message\(\s*[^;\n]*?"(?:specialist|calliope|tool|system)",\s*"([a-z_]+)"',
+        server,
+    ))
+    assert "desktop_commands" in written
+    assert "handoff" in written
+    missing = sorted(written - allowed)
+    assert missing == []
+    # The original migration is the 1.4.0 constraint and does not list the new kind.
+    assert "desktop_commands" not in migration
+
+
+def test_billing_classifier_requires_a_real_credit_refusal():
+    import re
+    source = (_HERE / "calliope.py").read_text(encoding="utf-8")
+    start = source.index("_PROVIDER_FAILURE_PATTERNS")
+    end = source.index("_PROVIDER_FAILURE_ADVICE")
+    namespace = {"re": re, "Any": object}
+    exec(source[start:end], namespace)
+    classify = namespace["classify_provider_failure"]
+    assert classify("RuntimeError: HTTP 402: This request requires more credits") == "billing"
+    assert classify("Error code: 402 - insufficient credits") == "billing"
+    assert classify("token count 1402 exceeded the window") == "unknown"
+    assert classify("credential file was unreadable") == "unknown"
+    assert classify('column "payment_id" does not exist') == "unknown"
+    assert classify("billing_mode was not set on the receipt") == "unknown"
+    assert classify("[Errno 32] Broken pipe") == "transport"
 
 
 def test_context_snapshot_staleness():

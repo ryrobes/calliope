@@ -370,6 +370,7 @@ test("agent turns are labelled and the cost readout names this request", () => {
     user_message: "[AGENT MESSAGE — question from Argus]\nwhich year?\n[/AGENT MESSAGE]",
   }).label, "Argus asks Callie")
   assert.equal(agentTurnLabel({ turn_kind: "chat", user_message: "hello" }), null)
-  assert.match(formatCollaborationCost({ tokens: 3000, usd: 0.0012, agents: 2 }), /this request: 3\.0k tokens/)
-  assert.match(formatCollaborationCost({ tokens: 3000, usd: 0.0012, agents: 2 }), /2 agents/)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: 1.25, agents: 2, cost_source: "reported", estimate: false }), /this request: 3\.0k tokens \/ \$1\.25 across 2 agents/)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: 1.25, agents: 2, estimate: true, cost_source: "estimate" }), /catalog estimate/)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: null, agents: 1, cost_source: "unavailable" }), /price unavailable/)
 })

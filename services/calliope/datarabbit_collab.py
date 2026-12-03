@@ -17,9 +17,8 @@ DEFAULT_CHAIN_MAX_TURNS = 8
 DEFAULT_MAX_ROUNDS = 6
 DEFAULT_MAX_ACTIVE_RUNS = 4
 
-# Display-only estimate for the pane readout. Not a billing charge.
-DEFAULT_USD_PER_MILLION_INPUT = 0.15
-DEFAULT_USD_PER_MILLION_OUTPUT = 0.60
+# No invented list price. A dollar figure comes from the provider's reported
+# cost, rvbbit.model_rates, or the OpenRouter catalog snapshot.
 
 
 def _bounded_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -212,27 +211,97 @@ def usage_tokens(usage: Any) -> tuple[int, int]:
     )
 
 
-def estimate_usd(input_tokens: int, output_tokens: int) -> float:
+def reported_usage_usd(usage: Any) -> float | None:
+    """An explicit upstream charge on a Hermes usage object. Never inferred."""
+    if not isinstance(usage, dict):
+        return None
+    candidates: list[Any] = [
+        usage.get("cost_usd"),
+        usage.get("total_cost_usd"),
+        usage.get("response_cost_usd"),
+        usage.get("response_cost"),
+    ]
+    cost = usage.get("cost")
+    if isinstance(cost, dict):
+        candidates.extend((cost.get("usd"), cost.get("total_usd"), cost.get("total")))
+    elif cost is not None:
+        candidates.append(cost)
+    for candidate in candidates:
+        try:
+            value = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            return value
+    return None
+
+
+def usage_model(usage: Any, runtime: Any = None) -> str:
+    usage = usage if isinstance(usage, dict) else {}
+    runtime = runtime if isinstance(runtime, dict) else {}
+    nested = usage.get("runtime") if isinstance(usage.get("runtime"), dict) else {}
+    model = str(runtime.get("model") or usage.get("model") or nested.get("model") or "").strip()
+    return model
+
+
+def price_usage(
+    usage: Any,
+    runtime: Any = None,
+    *,
+    input_per_mtok: Any = None,
+    output_per_mtok: Any = None,
+    prompt_per_token: Any = None,
+    completion_per_token: Any = None,
+) -> dict[str, Any]:
+    """Price one specialist run from a reported charge or a stored model rate.
+
+    ``model_rate`` is dollars per million tokens (rvbbit.model_rates).
+    ``prompt_per_token`` is the OpenRouter catalog unit (USD per token).
+    Neither is invented when the model is missing from both catalogs.
+    """
+    incoming, outgoing = usage_tokens(usage)
+    reported = reported_usage_usd(usage)
+    if reported is not None:
+        return {"usd": reported, "source": "reported", "estimate": False}
     try:
-        rate_in = float(os.environ.get("CALLIOPE_CHAIN_USD_PER_MILLION_INPUT") or DEFAULT_USD_PER_MILLION_INPUT)
+        per_m_in = float(input_per_mtok) if input_per_mtok is not None else None
+        per_m_out = float(output_per_mtok) if output_per_mtok is not None else None
     except (TypeError, ValueError):
-        rate_in = DEFAULT_USD_PER_MILLION_INPUT
+        per_m_in = per_m_out = None
+    if per_m_in is not None and per_m_out is not None:
+        return {
+            "usd": (incoming * per_m_in + outgoing * per_m_out) / 1_000_000,
+            "source": "model_rate",
+            "estimate": True,
+        }
     try:
-        rate_out = float(os.environ.get("CALLIOPE_CHAIN_USD_PER_MILLION_OUTPUT") or DEFAULT_USD_PER_MILLION_OUTPUT)
+        per_in = float(prompt_per_token) if prompt_per_token is not None else None
+        per_out = float(completion_per_token) if completion_per_token is not None else None
     except (TypeError, ValueError):
-        rate_out = DEFAULT_USD_PER_MILLION_OUTPUT
-    return (max(0, input_tokens) * rate_in + max(0, output_tokens) * rate_out) / 1_000_000
+        per_in = per_out = None
+    if per_in is not None and per_out is not None:
+        return {
+            "usd": incoming * per_in + outgoing * per_out,
+            "source": "openrouter_catalog",
+            "estimate": True,
+        }
+    return {"usd": None, "source": "unavailable", "estimate": True, "model": usage_model(usage, runtime)}
 
 
 def request_cost(rows: list[dict[str, Any]] | None, root_turn_id: str = "") -> dict[str, Any]:
-    """Tokens and a rough dollar figure for one human request's specialist runs.
+    """Tokens and a dollar figure for one human request's specialist runs.
 
     When ``root_turn_id`` is set, only runs on threads rooted at that turn
     count. An empty root includes every row, which is the whole chat.
+    Dollars are reported charges, or catalog rates attached to the row.
+    A run with neither leaves the total marked as an estimate or unavailable.
     """
     incoming = 0
     outgoing = 0
     agents: set[str] = set()
+    usd = 0.0
+    priced = 0
+    estimated = False
     root = str(root_turn_id or "")
     for row in rows or []:
         if not isinstance(row, dict):
@@ -245,12 +314,45 @@ def request_cost(rows: list[dict[str, Any]] | None, root_turn_id: str = "") -> d
         key = str(row.get("specialist_key") or "").strip().lower()
         if key:
             agents.add(key)
+        quote = price_usage(
+            row.get("usage"),
+            row.get("runtime"),
+            input_per_mtok=row.get("input_per_mtok"),
+            output_per_mtok=row.get("output_per_mtok"),
+            prompt_per_token=row.get("prompt_per_token"),
+            completion_per_token=row.get("completion_per_token"),
+        )
+        if quote["usd"] is None:
+            continue
+        priced += 1
+        usd += float(quote["usd"])
+        if quote["estimate"]:
+            estimated = True
+    have_runs = bool(incoming or outgoing or agents)
+    if priced == 0:
+        source = "unavailable"
+        shown = None
+        estimate = True
+    elif estimated:
+        source = "estimate"
+        shown = round(usd, 6)
+        estimate = True
+    else:
+        source = "reported"
+        shown = round(usd, 6)
+        estimate = False
+    if not have_runs and priced == 0:
+        shown = None
+        source = "unavailable"
+        estimate = False
     return {
         "input_tokens": incoming,
         "output_tokens": outgoing,
         "tokens": incoming + outgoing,
         "agents": len(agents),
-        "usd": round(estimate_usd(incoming, outgoing), 4),
+        "usd": shown,
+        "cost_source": source,
+        "estimate": estimate,
         "root_turn_id": root or None,
     }
 

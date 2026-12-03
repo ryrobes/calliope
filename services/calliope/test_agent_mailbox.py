@@ -477,6 +477,12 @@ def test_provider_failure_classifier_names_the_cause():
         'Error code: 400 - INVALID_ARGUMENT: The referenced name `#/$defs/_SketchStyleInput`…'
     ) == "request_rejected"
     assert calliope.classify_provider_failure("") == "unknown"
+    assert calliope.classify_provider_failure("Error code: 402 - insufficient credits") == "billing"
+    # A digit run, a credential, or a SQL column is not a credit refusal.
+    assert calliope.classify_provider_failure("token count 1402 exceeded the window") == "unknown"
+    assert calliope.classify_provider_failure("credential file was unreadable") == "unknown"
+    assert calliope.classify_provider_failure('column "payment_id" does not exist') == "unknown"
+    assert calliope.classify_provider_failure("billing_mode was not set on the receipt") == "unknown"
     # advice: billing forbids a same-provider retry; transport invites one
     assert "do not" in calliope.provider_failure_advice("billing")
     assert "retry after a short wait" in calliope.provider_failure_advice("transport")

@@ -3688,7 +3688,6 @@ export function DesktopShell() {
                   : undefined
                 return {
                   ...dp,
-                  ...(editedBy && dp.reactive ? { reactive: { ...dp.reactive, lastEditedBy: editedBy } } : {}),
                   ...(patch.title ? { title: patch.title } : {}),
                   ...(patch.sql ? { sql: patch.sql } : {}),
                   ...(patchApp
@@ -3727,6 +3726,7 @@ export function DesktopShell() {
                   reactive: dp.reactive
                     ? {
                         ...dp.reactive,
+                        ...(editedBy ? { lastEditedBy: editedBy } : {}),
                         ...(patch.sql ? { sourceSql: patch.sql } : {}),
                         ...(patchAppSql ? { sourceSql: patchAppSql } : {}),
                         version: (dp.reactive.version ?? 1) + 1,

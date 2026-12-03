@@ -1547,6 +1547,7 @@ export function DataGridWindow({
           // run SQL back into a spec where we can, else detach the shelf.
           lineage: p.lineage ? reconcileRollupLineage(p.lineage, trimmedSource) : p.lineage,
           reactive: {
+            ...p.reactive,
             blockName,
             sourceSql: trimmedSource,
             paramSubscriptions: subscriptions,
@@ -1909,6 +1910,7 @@ export function DataGridWindow({
       htmlBlock: next,
       view: { ...(p.view ?? {}), queryMode: "app", appDraft: "", activeTab: "app", sqlDraft: nextSql },
       reactive: {
+        ...p.reactive,
         blockName,
         sourceSql: nextSql,
         paramSubscriptions: p.reactive?.paramSubscriptions ?? [],
@@ -2201,6 +2203,7 @@ export function DataGridWindow({
     onChangePayload((p) => ({
       ...p,
       reactive: {
+        ...p.reactive,
         blockName: unique,
         sourceSql: p.reactive?.sourceSql ?? sourceSqlForPayload(p),
         paramSubscriptions: p.reactive?.paramSubscriptions ?? [],

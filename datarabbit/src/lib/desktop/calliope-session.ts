@@ -57,7 +57,9 @@ export interface CollaborationCost {
   input_tokens?: number
   output_tokens?: number
   agents?: number
-  usd?: number
+  usd?: number | null
+  cost_source?: string
+  estimate?: boolean
   root_turn_id?: string | null
 }
 

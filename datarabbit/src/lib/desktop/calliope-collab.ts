@@ -187,14 +187,23 @@ export function specialistMentionHint(agentKey: string | null | undefined): stri
 
 export function formatCollaborationCost(cost: {
   tokens?: number
-  usd?: number
+  usd?: number | null
   agents?: number
+  estimate?: boolean
+  cost_source?: string
 } | null | undefined): string | null {
   if (!cost || !cost.tokens) return null
   const tokens = cost.tokens >= 1000 ? `${(cost.tokens / 1000).toFixed(1)}k` : String(cost.tokens)
   const agents = cost.agents || 1
-  const usd = typeof cost.usd === "number" ? cost.usd.toFixed(4) : "0"
-  return `this request: ${tokens} tokens / ~$${usd} across ${agents} agent${agents === 1 ? "" : "s"}`
+  const who = `${agents} agent${agents === 1 ? "" : "s"}`
+  if (typeof cost.usd !== "number") {
+    return `this request: ${tokens} tokens across ${who} (price unavailable)`
+  }
+  const usd = cost.usd >= 0.01 ? cost.usd.toFixed(2) : cost.usd.toFixed(4)
+  if (cost.estimate || cost.cost_source === "estimate" || cost.cost_source === "model_rate" || cost.cost_source === "openrouter_catalog") {
+    return `this request: ${tokens} tokens / ~$${usd} across ${who} (catalog estimate)`
+  }
+  return `this request: ${tokens} tokens / $${usd} across ${who}`
 }
 
 export function liveSpecialistRuns(threads: Array<{

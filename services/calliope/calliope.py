@@ -4053,6 +4053,31 @@ CREATE TABLE IF NOT EXISTS rvbbit.calliope_desktop_apply_reports (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (session_id, call_id)
 );
+-- Migration 0302 allows handoff/progress/assistant/tool_*/system only.
+-- desktop_commands is written when a specialist drives the DataRabbit canvas.
+-- Published SQL stays immutable; this replaces the check on already-migrated
+-- 1.4.0 databases at server start, so the postgres image does not need a rebuild.
+DO $ddl$
+BEGIN
+    IF to_regclass('rvbbit.calliope_specialist_messages') IS NULL THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'calliope_specialist_messages_kind_check'
+          AND pg_get_constraintdef(oid) LIKE '%''desktop_commands''%'
+    ) THEN
+        ALTER TABLE rvbbit.calliope_specialist_messages
+            DROP CONSTRAINT IF EXISTS calliope_specialist_messages_kind_check;
+        ALTER TABLE rvbbit.calliope_specialist_messages
+            ADD CONSTRAINT calliope_specialist_messages_kind_check
+            CHECK (kind IN (
+                'handoff','progress','assistant','tool_started','tool_completed',
+                'tool_failed','system','desktop_commands'
+            ));
+    END IF;
+END
+$ddl$;
 -- "Fork from here": where this chat was copied from (calliope_fork.py).
 ALTER TABLE rvbbit.calliope_sessions
     ADD COLUMN IF NOT EXISTS forked_from jsonb;
@@ -34751,12 +34776,56 @@ def _session_json(row: Any) -> dict[str, Any]:
     return item
 
 
+def _collaboration_model_rates(conn: Any, models: list[str]) -> dict[str, dict[str, float]]:
+    """Per-model prices from rvbbit.model_rates, then the OpenRouter snapshot."""
+    found: dict[str, dict[str, float]] = {}
+    wanted = [model for model in models if model]
+    if not wanted:
+        return found
+    try:
+        for row in conn.execute(
+            "SELECT model, input_per_mtok, output_per_mtok "
+            "FROM rvbbit.model_rates WHERE model = ANY(%s)",
+            (wanted,),
+        ).fetchall():
+            found[str(row["model"])] = {
+                "input_per_mtok": float(row["input_per_mtok"]),
+                "output_per_mtok": float(row["output_per_mtok"]),
+            }
+    except Exception:
+        pass
+    missing = [model for model in wanted if model not in found]
+    if not missing:
+        return found
+    try:
+        for row in conn.execute(
+            "SELECT model, rates FROM rvbbit.model_price_snapshots WHERE model = ANY(%s)",
+            (missing,),
+        ).fetchall():
+            rates = row.get("rates") or {}
+            if isinstance(rates, str):
+                rates = json.loads(rates)
+            if not isinstance(rates, dict):
+                continue
+            prompt = rates.get("prompt")
+            completion = rates.get("completion")
+            if prompt is None or completion is None:
+                continue
+            found[str(row["model"])] = {
+                "prompt_per_token": float(prompt),
+                "completion_per_token": float(completion),
+            }
+    except Exception:
+        pass
+    return found
+
+
 def _collaboration_readout(conn: Any, session_id: str) -> dict[str, Any]:
-    """Token readout for the latest human turn's specialist runs. Empty on failure."""
+    """Token and price readout for the latest human turn's specialist runs."""
     import datarabbit_collab
     try:
         rows = conn.execute(
-            "SELECT t.root_turn_id::text AS root_turn_id, r.usage, s.specialist_key "
+            "SELECT t.root_turn_id::text AS root_turn_id, r.usage, r.runtime, s.specialist_key "
             "FROM rvbbit.calliope_specialist_runs r "
             "JOIN rvbbit.calliope_specialist_threads t ON t.id=r.thread_id "
             "JOIN rvbbit.calliope_specialists s ON s.id=r.specialist_id "
@@ -34771,8 +34840,25 @@ def _collaboration_readout(conn: Any, session_id: str) -> dict[str, Any]:
         ).fetchone()
     except Exception:
         return {}
+    prepared = []
+    models = []
+    for row in rows:
+        item = dict(row)
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+        runtime = item.get("runtime") if isinstance(item.get("runtime"), dict) else {}
+        item["usage"] = usage
+        item["runtime"] = runtime
+        model = datarabbit_collab.usage_model(usage, runtime)
+        item["model"] = model
+        if model:
+            models.append(model)
+        prepared.append(item)
+    rates = _collaboration_model_rates(conn, models)
+    for item in prepared:
+        quote = rates.get(item.get("model") or "") or {}
+        item.update(quote)
     root = str(latest["id"]) if latest and latest.get("id") else ""
-    return datarabbit_collab.request_cost([dict(row) for row in rows], root)
+    return datarabbit_collab.request_cost(prepared, root)
 
 
 def _specialist_thread_summary_json(row: Any) -> dict[str, Any]:
@@ -36297,9 +36383,13 @@ def capture_server_loop(app: Any) -> Any:
 
 _PROVIDER_FAILURE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     # Order matters: the first category whose pattern matches wins.
+    # Billing is only a real credit refusal. A bare "402", "credit", "billing",
+    # or "payment" also matches token counts, credentials, and SQL column names.
     ("billing", (
-        "402", "requires more credits", "insufficient credits", "add more credits",
-        "insufficient_quota", "billing", "payment", "spending limit", "credit",
+        "http 402", "status 402", "error 402", "code: 402", "code 402",
+        "requires more credits", "insufficient credits", "insufficient credit",
+        "add more credits", "insufficient_quota", "payment required",
+        "spending limit",
     )),
     ("auth", (
         "401", "revoked", "unauthorized", "invalid api key", "api key not valid",
@@ -36324,10 +36414,15 @@ def classify_provider_failure(error_text: Any) -> str:
     reasonable; request_rejected means the payload itself is incompatible
     (e.g. Gemini refusing $defs-bearing tool results) so retrying unchanged
     will fail every time. Unknown causes return "unknown".
+
+    A 402 counts only as its own status code, not as a substring of another
+    number. Words like credit, billing, and payment are not enough on their own.
     """
     text = str(error_text or "").casefold()
     if not text.strip():
         return "unknown"
+    if re.search(r"(?<!\d)402(?!\d)", text):
+        return "billing"
     for category, needles in _PROVIDER_FAILURE_PATTERNS:
         if any(needle in text for needle in needles):
             return category

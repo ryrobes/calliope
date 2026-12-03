@@ -192,7 +192,7 @@ function commandChipLabel(cmd: AssistantCommand, report?: AssistantApplyResult):
   const skipped = report?.status === "skipped"
   switch (cmd.op) {
     case "create_block":
-      return `${skipped ? "couldn't create" : cmd.app ? "built" : cmd.chart ? "charted" : "created"} ${cmd.name ?? cmd.title ?? "block"}`
+      return `${skipped ? "couldn't create" : cmd.app ? "built" : cmd.chart ? "charted" : "created"} ${report?.target || cmd.name || cmd.title || "block"}`
     case "update_block":
       return `${skipped ? "couldn't update" : "updated"} ${cmd.target}`
     case "emit_param":
