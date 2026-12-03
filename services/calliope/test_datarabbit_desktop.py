@@ -74,6 +74,19 @@ def test_tool_result_unwraps_and_refuses_errors():
     }) == []
 
 
+def test_any_profile_in_a_datarabbit_session_may_drive_the_desktop():
+    """The gate is the session origin, not which Hermes profile owns the run."""
+    assert desktop.desktop_origin_allowed("datarabbit") is True
+    assert desktop.desktop_origin_allowed("calliope") is False
+    assert desktop.desktop_origin_allowed(None) is False
+    assert desktop.desktop_origin_allowed("datarabbit ") is False
+    source = (_HERE / "server.py").read_text(encoding="utf-8")
+    gate = source.split("def _datarabbit_desktop_tool", 1)[1].split("def _mcp_datarabbit_desktop", 1)[0]
+    assert "desktop_origin_allowed" in gate
+    assert "specialist_key" not in gate
+    assert "profile_name" not in gate
+
+
 def test_desktop_event_is_datarabbit_only_and_deduped():
     data = {
         "tool_name": "mcp__Warehouse__datarabbit_desktop",
@@ -88,6 +101,30 @@ def test_desktop_event_is_datarabbit_only_and_deduped():
     assert seen == {"c1"}
     other_server = {**data, "tool_name": "mcp__Other__datarabbit_desktop", "call_id": "c2"}
     assert desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", other_server, set()) is None
+
+
+def test_specialist_named_tool_completed_yields_a_desktop_event():
+    """A specialist profile publishes the canvas tool as mcp__Specialist__datarabbit_desktop.
+
+    tool.completed on that wire name carries the validated commands. The same
+    call id is not forwarded again, and an unknown server still is not the canvas.
+    """
+    data = {
+        "tool_name": "mcp__Specialist__datarabbit_desktop",
+        "call_id": "spec-1",
+        "result": {"commands": [{"op": "focus_block", "target": "revenue"}]},
+    }
+    seen: set[str] = set()
+    event = desktop.desktop_event_from_tool("datarabbit", "tool.completed", data, seen)
+    assert event["call_id"] == "spec-1"
+    assert event["commands"] == [{"op": "focus_block", "target": "revenue"}]
+    assert seen == {"spec-1"}
+    assert desktop.desktop_event_from_tool("datarabbit", "tool.result_ready", data, seen) is None
+    assert desktop.desktop_event_from_tool("calliope", "tool.completed", data, set()) is None
+    assert desktop.is_desktop_tool("mcp__Specialist__datarabbit_desktop")
+    assert desktop.is_desktop_tool("mcp__Warehouse__datarabbit_desktop")
+    assert not desktop.is_desktop_tool("mcp__Other__datarabbit_desktop")
+    assert not desktop.is_desktop_tool("mcp__Specialist/evil__datarabbit_desktop")
 
 
 def test_hermes_result_envelope_unwraps_to_commands():

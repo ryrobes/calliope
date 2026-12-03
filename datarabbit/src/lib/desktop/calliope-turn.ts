@@ -281,6 +281,25 @@ export interface SelectedCellSnapshot {
   row: Record<string, unknown>
 }
 
+/** The cached transcript is behind the session row the event stream just reported. */
+export function transcriptNeedsServerRefresh(
+  cachedUpdatedAt: string | null | undefined,
+  sessionUpdatedAt: string | null | undefined,
+): boolean {
+  if (!sessionUpdatedAt) return false
+  return cachedUpdatedAt !== sessionUpdatedAt
+}
+
+/** True when the server has an assistant reply the local pane has not shown. */
+export function serverTranscriptIsNewer(
+  local: Array<{ role: string; text?: string }>,
+  server: Array<{ role: string; text?: string }>,
+): boolean {
+  const lastServer = [...server].reverse().find((message) => message.role === "assistant" && message.text?.trim())
+  if (!lastServer) return server.length > local.length
+  return !local.some((message) => message.role === "assistant" && message.text?.trim() === lastServer.text?.trim())
+}
+
 /** Bound a grid selection before it rides client_context. */
 export function boundedSelectedCells(value: unknown, limit = 8): SelectedCellSnapshot[] {
   if (!Array.isArray(value)) return []

@@ -42335,6 +42335,16 @@ def register_calliope_routes(
             return None, json_response({"error": {"code": "ACCESS_PENDING"}}, 403)
         return owner, None
 
+    import calliope_agents
+    calliope_agents.register(
+        mcp,
+        conn_factory,
+        api_owner,
+        json_response,
+        profiles=hermes_profiles.profiles,
+        read_session=_canonical_owner,
+    )
+
     import system_console
     import desktop_health
     system_console.register(mcp, conn_factory, api_owner, json_response,

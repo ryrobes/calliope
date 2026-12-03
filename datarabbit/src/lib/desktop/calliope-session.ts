@@ -5,10 +5,10 @@
  *
  * Caddy on the DataRabbit door already proxies `/api/calliope/*` with the
  * warehouse session cookie. This client does not call Hermes and does not add
- * a route. A later profile picker passes `agentKey`; a later multi-window
- * dock passes `slot` so each window keeps its own session id. Sessions are
- * ordinary Calliope sessions (title-tagged, `origin_client=datarabbit`), so
- * Calliope's own UI and its sharing model can see them without a second store.
+ * a route. The dock picker passes `agentKey`; each open chat passes `slot`
+ * so that window keeps its own session id. Sessions are ordinary Calliope
+ * sessions (title-tagged, `origin_client=datarabbit`), so Calliope's own UI
+ * and its sharing model can see them without a second store.
  */
 
 import type { AssistantCommand } from "./assistant"
@@ -37,14 +37,49 @@ export function saveAssistantChatMode(mode: AssistantChatMode): void {
 const SLOT_KEY = "rvbbit-lens.assistant.calliope-slot.v1"
 const APPLIED_KEY = "rvbbit-lens.assistant.calliope-applied.v1"
 const TRANSCRIPT_KEY = "rvbbit-lens.assistant.calliope-transcript.v1"
+const TRANSCRIPT_STAMP_KEY = "rvbbit-lens.assistant.calliope-transcript-stamp.v1"
 
 export interface CalliopeSessionSummary {
   id: string
   title: string
   origin_client?: string
+  specialist_key?: string | null
   updated_at?: string
   active_turn_id?: string | null
   active_turn_client_id?: string | null
+}
+
+export interface CalliopeAgent {
+  key: string
+  name: string
+  role_label?: string
+  description?: string
+  primary?: boolean
+  profile?: string | null
+  capabilities?: string[]
+}
+
+export const CALLIE_AGENT: CalliopeAgent = {
+  key: "calliope",
+  name: "Callie",
+  role_label: "Warehouse muse",
+  primary: true,
+  profile: null,
+}
+
+const AGENTS = "/api/calliope/agents"
+
+export async function listCalliopeAgents(): Promise<CalliopeAgent[]> {
+  const response = await fetch(AGENTS, {
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  })
+  if (!response.ok) throw await readError(response)
+  const body = await response.json() as { agents?: CalliopeAgent[] }
+  const agents = Array.isArray(body.agents) ? body.agents.filter((agent) => agent && typeof agent.key === "string" && agent.key) : []
+  if (!agents.some((agent) => agent.key === "calliope")) agents.unshift(CALLIE_AGENT)
+  return agents
 }
 
 export interface CalliopeTurnRecord {
@@ -322,6 +357,28 @@ export function loadCallieTranscript(sessionId: string): CallieTranscriptMessage
     return Array.isArray(messages) ? messages : []
   } catch {
     return []
+  }
+}
+
+export function loadCallieTranscriptStamp(sessionId: string): string | null {
+  if (typeof window === "undefined" || !sessionId) return null
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TRANSCRIPT_STAMP_KEY) || "{}") as Record<string, unknown>
+    const stamp = parsed[sessionId]
+    return typeof stamp === "string" && stamp ? stamp : null
+  } catch {
+    return null
+  }
+}
+
+export function saveCallieTranscriptStamp(sessionId: string, updatedAt: string | null | undefined): void {
+  if (typeof window === "undefined" || !sessionId || !updatedAt) return
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TRANSCRIPT_STAMP_KEY) || "{}") as Record<string, string>
+    parsed[sessionId] = updatedAt
+    window.localStorage.setItem(TRANSCRIPT_STAMP_KEY, JSON.stringify(parsed))
+  } catch {
+    // best-effort
   }
 }
 

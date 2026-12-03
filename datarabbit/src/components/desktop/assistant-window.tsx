@@ -13,7 +13,7 @@
  * Desktop (classic) still uses rvbbit.desktop_assistant_turn.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react"
 import type {
   DesktopParamValue,
   DesktopWindowState,
@@ -43,25 +43,52 @@ import {
   type TurnToolEvent,
 } from "@/lib/desktop/assistant"
 import {
+  CALLIE_AGENT,
   createCalliopeSession,
   getCalliopeSession,
+  listCalliopeAgents,
   listCalliopeSessions,
   loadAppliedDesktopCalls,
   loadAssistantChatMode,
   loadCallieSessionId,
   loadCallieTranscript,
+  loadCallieTranscriptStamp,
   messagesFromTurns,
   rememberAppliedDesktopCall,
   saveAssistantChatMode,
   saveCallieSessionId,
   saveCallieTranscript,
+  saveCallieTranscriptStamp,
   stopCalliopeTurn,
   streamCalliopeTurn,
   type AssistantChatMode,
+  type CalliopeAgent,
   type CalliopeSessionSummary,
 } from "@/lib/desktop/calliope-session"
-import { assistantTextForDisplay } from "@/lib/desktop/calliope-turn"
-import { useAssistantIdentity } from "@/lib/desktop/assistant-identity"
+import { assistantTextForDisplay, serverTranscriptIsNewer, transcriptNeedsServerRefresh } from "@/lib/desktop/calliope-turn"
+import {
+  CLASSIC_WINDOW_ID,
+  activeTurnToReattach,
+  cascadedRect,
+  claimDesktopCall,
+  closeDockWindow,
+  createClaimStore,
+  desktopCallKey,
+  enqueueApply,
+  focusDockWindow,
+  loadDockWindows,
+  markDockActivity,
+  openDockWindow,
+  placeDockWindow,
+  retitleDockWindows,
+  saveDockWindows,
+  sessionEventIsActivity,
+  unreadAfterRefresh,
+  withMigratedPrimary,
+  type DockRect,
+  type DockWindowRecord,
+  type DockWindowsState,
+} from "@/lib/desktop/calliope-windows"
 import type { AssistantBlockExecutionObservation } from "@/lib/desktop/assistant-execution"
 import type { ReactCodeMirrorRef } from "@uiw/react-codemirror"
 import { AssistantChatInput } from "./assistant-chat-input"
@@ -100,6 +127,32 @@ interface AssistantWindowProps {
     commands: AssistantCommand[],
     options?: AssistantApplyOptions,
   ) => Promise<AssistantApplyResult[]>
+  /** When set, this pane is that one session (or the classic thread). */
+  slot?: string
+  boundSessionId?: string | null
+  agentKey?: string
+  windowKind?: "callie" | "classic"
+  foreground?: boolean
+  /** Session row updated_at from the dock's session-events refresh. */
+  sessionUpdatedAt?: string | null
+  agents?: CalliopeAgent[]
+  onActivity?: () => void
+  onRequestClassic?: () => void
+  onRequestCallie?: () => void
+}
+
+const claimedDesktopCalls = createClaimStore()
+let claimsHydrated = false
+
+function claimCanvasCall(callId: string, commands: unknown): boolean {
+  if (!claimsHydrated) {
+    for (const id of loadAppliedDesktopCalls()) claimedDesktopCalls.add(id)
+    claimsHydrated = true
+  }
+  const key = desktopCallKey(callId, commands)
+  const won = claimDesktopCall(key, claimedDesktopCalls)
+  if (won) rememberAppliedDesktopCall(key)
+  return won
 }
 
 function callieTranscriptIsPartial(messages: AssistantMessage[]): boolean {
@@ -218,13 +271,6 @@ function historicalReplayFor(
 // that survives workspace switches, never appears in scenes or desktop state,
 // and is always exactly where you left her. Position persists per browser.
 
-interface DockRect {
-  x: number
-  y: number
-  width: number
-  height: number
-}
-
 const DOCK_KEY = "rvbbit-lens.assistant.dock.v1"
 
 function loadDockState(): { open: boolean; rect: DockRect | null } {
@@ -257,126 +303,372 @@ function defaultDockRect(): DockRect {
   return { x: Math.max(16, w - 464), y: 84, width: 440, height: 640 }
 }
 
+const paneGlass: CSSProperties = {
+  background:
+    "linear-gradient(145deg, color-mix(in oklch, var(--main) 5%, color-mix(in oklch, var(--block-bg) 30%, transparent)), color-mix(in oklch, var(--background) 24%, transparent))",
+  backdropFilter: "blur(18px) saturate(1.08)",
+  WebkitBackdropFilter: "blur(18px) saturate(1.08)",
+  boxShadow:
+    "0 18px 54px oklch(0% 0 0 / 0.18), inset 0 1px 0 color-mix(in oklch, var(--foreground) 5%, transparent)",
+}
+
+function paneButtonStyle(): CSSProperties {
+  return {
+    background: "color-mix(in oklch, var(--background) 62%, transparent)",
+    border: "1px solid color-mix(in oklch, var(--foreground) 14%, transparent)",
+    color: "color-mix(in oklch, var(--foreground) 70%, transparent)",
+    backdropFilter: "blur(12px)",
+  }
+}
+
+function ChatsMenu({
+  agents,
+  sessions,
+  windows,
+  unread,
+  creating,
+  error,
+  onFocus,
+  onReopen,
+  onStart,
+  onClassic,
+  onCloseChat,
+}: {
+  agents: CalliopeAgent[]
+  sessions: CalliopeSessionSummary[]
+  windows: DockWindowRecord[]
+  unread: string[]
+  creating: boolean
+  error: string | null
+  onFocus: (id: string) => void
+  onReopen: (session: CalliopeSessionSummary) => void
+  onStart: (agent: CalliopeAgent) => void
+  onClassic: () => void
+  onCloseChat: (id: string) => void
+}) {
+  const openIds = new Set(windows.map((window) => window.id))
+  const past = sessions.filter((session) => !openIds.has(session.id)).slice(0, 4)
+  const roster = agents.length ? agents : [CALLIE_AGENT]
+  return (
+    <div
+      className="absolute left-2 right-2 top-9 z-[3] max-h-72 overflow-y-auto rounded-xl p-1.5 text-[11px]"
+      style={{ ...paneButtonStyle(), color: "var(--foreground)" }}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="px-1.5 py-1 text-[9px] uppercase tracking-wide opacity-50">New chat</div>
+      {roster.map((agent) => (
+        <button key={agent.key} type="button" disabled={creating} className="block w-full truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10 disabled:opacity-40" onClick={() => onStart(agent)}>
+          {agent.primary ? "Callie" : agent.name}
+          {agent.primary ? <span className="opacity-50"> · default</span> : null}
+        </button>
+      ))}
+      {windows.length ? <div className="px-1.5 pb-1 pt-2 text-[9px] uppercase tracking-wide opacity-50">Open</div> : null}
+      {windows.map((window) => (
+        <div key={window.id} className="flex items-center gap-1">
+          <button type="button" className="min-w-0 flex-1 truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10" onClick={() => onFocus(window.id)}>
+            {unread.includes(window.id) ? <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-main align-middle" aria-label="unread" /> : null}
+            {window.title}
+          </button>
+          <button type="button" className="rounded-lg px-1.5 py-1 opacity-50 hover:opacity-100" onClick={() => onCloseChat(window.id)} aria-label={`Close ${window.title}`}>
+            ✕
+          </button>
+        </div>
+      ))}
+      {past.length ? <div className="px-1.5 pb-1 pt-2 text-[9px] uppercase tracking-wide opacity-50">Reopen</div> : null}
+      {past.map((session) => (
+        <button key={session.id} type="button" className="block w-full truncate rounded-lg px-1.5 py-1 text-left hover:bg-main/10" onClick={() => onReopen(session)}>
+          {session.title || "DataRabbit"}
+        </button>
+      ))}
+      {!openIds.has(CLASSIC_WINDOW_ID) ? (
+        <button type="button" className="mt-1 block w-full rounded-lg px-1.5 py-1 text-left opacity-70 hover:bg-main/10" onClick={onClassic}>
+          Desktop (classic)
+        </button>
+      ) : null}
+      {error ? <div className="px-1.5 py-1 text-red-700/80">{error}</div> : null}
+    </div>
+  )
+}
+
 export function AssistantDock({
   open,
   onClose,
+  applyCommands,
+  queuedAttachments,
   ...windowProps
 }: { open: boolean; onClose: () => void } & AssistantWindowProps) {
-  const identity = useAssistantIdentity()
-  const [rect, setRect] = useState<DockRect | null>(null)
-  const dragRef = useRef<{ mode: "move" | "resize"; startX: number; startY: number; base: DockRect } | null>(null)
+  const [dock, setDock] = useState<DockWindowsState | null>(null)
+  const [agents, setAgents] = useState<CalliopeAgent[]>([CALLIE_AGENT])
+  const [sessions, setSessions] = useState<CalliopeSessionSummary[]>([])
+  const [menuFor, setMenuFor] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [menuError, setMenuError] = useState<string | null>(null)
+  const [launcherRect, setLauncherRect] = useState<DockRect | null>(null)
+  const dragRef = useRef<{ id: string; mode: "move" | "resize"; startX: number; startY: number; base: DockRect } | null>(null)
 
   useEffect(() => {
-    setRect(loadDockState().rect ?? defaultDockRect())
+    const saved = loadDockState()
+    setDock(withMigratedPrimary(loadDockWindows(), loadCallieSessionId("primary"), saved.rect))
   }, [])
 
   useEffect(() => {
-    if (rect) saveDockState(open, rect)
-  }, [open, rect])
+    if (!dock) return
+    saveDockWindows(dock)
+    const focused = dock.windows.find((window) => window.id === dock.focusedId)
+    saveDockState(open, focused?.rect ?? null)
+    if (focused?.kind === "callie") saveCallieSessionId(focused.id, "primary")
+  }, [dock, open])
 
-  const startDrag = useCallback(
-    (mode: "move" | "resize") => (e: ReactPointerEvent) => {
-      if (!rect) return
-      e.preventDefault()
-      dragRef.current = { mode, startX: e.clientX, startY: e.clientY, base: rect }
-      const onMove = (ev: globalThis.PointerEvent) => {
-        const d = dragRef.current
-        if (!d) return
-        const dx = ev.clientX - d.startX
-        const dy = ev.clientY - d.startY
-        if (d.mode === "move") {
-          setRect({
-            ...d.base,
-            x: Math.min(Math.max(d.base.x + dx, 8 - d.base.width + 120), window.innerWidth - 120),
-            y: Math.min(Math.max(d.base.y + dy, 36), window.innerHeight - 60),
-          })
-        } else {
-          setRect({
-            ...d.base,
-            width: Math.max(320, d.base.width + dx),
-            height: Math.max(280, d.base.height + dy),
-          })
-        }
-      }
-      const onUp = () => {
-        dragRef.current = null
-        window.removeEventListener("pointermove", onMove)
-        window.removeEventListener("pointerup", onUp)
-      }
-      window.addEventListener("pointermove", onMove)
-      window.addEventListener("pointerup", onUp)
-    },
-    [rect],
-  )
+  const noteSessions = useCallback((nextSessions: CalliopeSessionSummary[]) => {
+    setSessions(nextSessions)
+    setDock((current) => current
+      ? retitleDockWindows(unreadAfterRefresh(current, nextSessions), nextSessions)
+      : current)
+  }, [])
 
-  if (!open || !rect) return null
-  // No conventional window chrome: a faint tinted glass field gives the dock
-  // a readable boundary while preserving the assistant's floating OS-layer
-  // character. The drag pill and resize corner remain the only controls.
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    void listCalliopeAgents().then((next) => {
+      if (!cancelled) setAgents(next.length ? next : [CALLIE_AGENT])
+    }).catch(() => {
+      if (!cancelled) setAgents([CALLIE_AGENT])
+    })
+    void listCalliopeSessions("datarabbit").then((next) => {
+      if (!cancelled) noteSessions(next)
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open, noteSessions])
+
+  const openIds = dock?.windows.filter((window) => window.kind === "callie").map((window) => window.id).join("\0") ?? ""
+  useEffect(() => {
+    if (!open || !openIds || typeof EventSource === "undefined") return
+    const sources = openIds.split("\0").filter(Boolean).map((id) => {
+      const source = new EventSource(`/api/calliope/session-events?session=${encodeURIComponent(id)}`, { withCredentials: true })
+      source.addEventListener("calliope.sessions.changed", () => {
+        if (!sessionEventIsActivity("calliope.sessions.changed")) return
+        setDock((current) => current ? markDockActivity(current, id) : current)
+        void listCalliopeSessions("datarabbit").then(noteSessions).catch(() => {})
+      })
+      return source
+    })
+    return () => {
+      for (const source of sources) source.close()
+    }
+  }, [open, openIds, noteSessions])
+
+  const applySerialized = useCallback((commands: AssistantCommand[], options?: AssistantApplyOptions) => (
+    enqueueApply(() => applyCommands(commands, options))
+  ), [applyCommands])
+
+  const updateDock = useCallback((recipe: (current: DockWindowsState) => DockWindowsState) => {
+    setDock((current) => current ? recipe(current) : current)
+  }, [])
+
+  const startDrag = useCallback((id: string, mode: "move" | "resize", base: DockRect) => (event: ReactPointerEvent) => {
+    event.preventDefault()
+    event.stopPropagation()
+    dragRef.current = { id, mode, startX: event.clientX, startY: event.clientY, base }
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag) return
+      const dx = ev.clientX - drag.startX
+      const dy = ev.clientY - drag.startY
+      const rect = drag.mode === "move"
+        ? {
+            ...drag.base,
+            x: Math.min(Math.max(drag.base.x + dx, 8 - drag.base.width + 120), window.innerWidth - 120),
+            y: Math.min(Math.max(drag.base.y + dy, 36), window.innerHeight - 60),
+          }
+        : {
+            ...drag.base,
+            width: Math.max(320, drag.base.width + dx),
+            height: Math.max(280, drag.base.height + dy),
+          }
+      if (drag.id === "launcher") setLauncherRect(rect)
+      else updateDock((current) => placeDockWindow(current, drag.id, rect))
+    }
+    const onUp = () => {
+      dragRef.current = null
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+    }
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onUp)
+  }, [updateDock])
+
+  const startAgent = useCallback(async (agent: CalliopeAgent) => {
+    setCreating(true)
+    setMenuError(null)
+    try {
+      const created = await createCalliopeSession({
+        title: agent.primary ? "desktop" : agent.name,
+        agentKey: agent.key,
+        originClient: "datarabbit",
+      })
+      setSessions((prev) => [created, ...prev.filter((session) => session.id !== created.id)])
+      updateDock((current) => openDockWindow(current, {
+        id: created.id,
+        kind: "callie",
+        agentKey: created.specialist_key || agent.key,
+        title: created.title || (agent.primary ? "Callie" : agent.name),
+        rect: null,
+      }))
+      setMenuFor(null)
+    } catch (err) {
+      setMenuError(err instanceof Error ? err.message : "Could not start that chat")
+    } finally {
+      setCreating(false)
+    }
+  }, [updateDock])
+
+  const reopenSession = useCallback((session: CalliopeSessionSummary) => {
+    updateDock((current) => openDockWindow(current, {
+      id: session.id,
+      kind: "callie",
+      agentKey: session.specialist_key || "calliope",
+      title: session.title || "DataRabbit",
+      rect: null,
+    }))
+    setMenuFor(null)
+  }, [updateDock])
+
+  const openClassic = useCallback(() => {
+    updateDock((current) => openDockWindow(current, {
+      id: CLASSIC_WINDOW_ID,
+      kind: "classic",
+      agentKey: "classic",
+      title: "Desktop (classic)",
+      rect: null,
+    }))
+    setMenuFor(null)
+  }, [updateDock])
+
+  if (!open || !dock) return null
+  const panes = dock.windows.length ? dock.windows : [{
+    id: "launcher",
+    kind: "callie" as const,
+    agentKey: "calliope",
+    title: "Callie",
+    rect: defaultDockRect(),
+  }]
+  const viewport = { width: window.innerWidth, height: window.innerHeight }
+
   return (
-    <div
-      data-rvbbit-capture-exclude
-      className="fixed flex flex-col rounded-[18px]"
-      style={{
-        left: rect.x,
-        top: rect.y,
-        width: rect.width,
-        height: rect.height,
-        zIndex: 80,
-        background:
-          "linear-gradient(145deg, color-mix(in oklch, var(--main) 5%, color-mix(in oklch, var(--block-bg) 30%, transparent)), color-mix(in oklch, var(--background) 24%, transparent))",
-        backdropFilter: "blur(18px) saturate(1.08)",
-        WebkitBackdropFilter: "blur(18px) saturate(1.08)",
-        boxShadow:
-          "0 18px 54px oklch(0% 0 0 / 0.18), inset 0 1px 0 color-mix(in oklch, var(--foreground) 5%, transparent)",
-      }}
-    >
-      <div
-        onPointerDown={startDrag("move")}
-        className="flex shrink-0 cursor-move select-none items-center justify-between px-2 pb-1.5 pt-2"
-      >
-        <span
-          className="flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px]"
-          style={{
-            background: "color-mix(in oklch, var(--background) 62%, transparent)",
-            border: "1px solid color-mix(in oklch, var(--main) 22%, transparent)",
-            color: "var(--foreground)",
-            backdropFilter: "blur(12px)",
-          }}
-        >
-          <AssistantIdentityMark
-            className="grid h-4 w-4 place-items-center"
-            fallbackStyle={{
-              color: "var(--main)",
-              textShadow: "0 0 12px color-mix(in oklch, var(--main) 60%, transparent)",
+    <>
+      {panes.map((pane, index) => {
+        const launched = pane.id === "launcher"
+        const focused = launched || pane.id === dock.focusedId
+        const rect = (pane.id === "launcher" ? launcherRect : pane.rect) ?? cascadedRect(index, viewport)
+        const unread = dock.unread.includes(pane.id)
+        return (
+          <div
+            key={pane.id}
+            data-rvbbit-capture-exclude
+            data-assistant-pane={pane.id}
+            className="fixed flex flex-col rounded-[18px]"
+            style={{ ...paneGlass, left: rect.x, top: rect.y, width: rect.width, height: rect.height, zIndex: focused ? 84 : 80 }}
+            onPointerDown={() => {
+              setMenuFor(null)
+              if (!launched) updateDock((current) => focusDockWindow(current, pane.id))
             }}
-          />
-          {identity.name}
-        </span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="grid h-5 w-5 place-items-center rounded-full text-[11px] leading-none"
-          style={{
-            background: "color-mix(in oklch, var(--background) 62%, transparent)",
-            border: "1px solid color-mix(in oklch, var(--foreground) 14%, transparent)",
-            color: "color-mix(in oklch, var(--foreground) 60%, transparent)",
-            backdropFilter: "blur(12px)",
-          }}
-          title={`Dismiss ${identity.name} (the thread is kept)`}
-        >
-          ✕
-        </button>
-      </div>
-      <div className="min-h-0 flex-1">
-        <AssistantWindow {...windowProps} />
-      </div>
-      <div
-        onPointerDown={startDrag("resize")}
-        className="absolute -bottom-1 -right-1 h-5 w-5 cursor-nwse-resize"
-        title="Resize"
-      />
-    </div>
+          >
+            <div
+              onPointerDown={startDrag(pane.id, "move", rect)}
+              className="flex shrink-0 cursor-move select-none items-center justify-between gap-1 px-2 pb-1.5 pt-2"
+            >
+              <button
+                type="button"
+                className="flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px]"
+                style={paneButtonStyle()}
+                aria-label="Chats"
+                aria-expanded={menuFor === pane.id}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setMenuFor((current) => current === pane.id ? null : pane.id)
+                }}
+                onPointerDown={(event) => event.stopPropagation()}
+              >
+                <AssistantIdentityMark
+                  className="grid h-4 w-4 shrink-0 place-items-center"
+                  fallbackStyle={{
+                    color: "var(--main)",
+                    textShadow: "0 0 12px color-mix(in oklch, var(--main) 60%, transparent)",
+                  }}
+                />
+                <span className="truncate">{pane.title}</span>
+                {unread ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-main" aria-label="unread" /> : null}
+              </button>
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  if (launched || dock.windows.length <= 1) onClose()
+                  else updateDock((current) => closeDockWindow(current, pane.id))
+                }}
+                onPointerDown={(event) => event.stopPropagation()}
+                className="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[11px] leading-none"
+                style={paneButtonStyle()}
+                title={dock.windows.length > 1 ? `Close ${pane.title}` : `Dismiss ${pane.title} (the thread is kept)`}
+              >
+                ✕
+              </button>
+            </div>
+            {menuFor === pane.id || launched ? (
+              <ChatsMenu
+                agents={agents}
+                sessions={sessions}
+                windows={dock.windows}
+                unread={dock.unread}
+                creating={creating}
+                error={menuError}
+                onFocus={(id) => {
+                  updateDock((current) => focusDockWindow(current, id))
+                  setMenuFor(null)
+                }}
+                onReopen={reopenSession}
+                onStart={(agent) => void startAgent(agent)}
+                onClassic={openClassic}
+                onCloseChat={(id) => {
+                  updateDock((current) => closeDockWindow(current, id))
+                  setMenuFor(null)
+                }}
+              />
+            ) : null}
+            <div className="min-h-0 flex-1">
+              {launched ? null : (
+                <AssistantWindow
+                  {...windowProps}
+                  applyCommands={applySerialized}
+                  queuedAttachments={focused ? queuedAttachments : []}
+                  slot={pane.id}
+                  boundSessionId={pane.kind === "callie" ? pane.id : null}
+                  agentKey={pane.agentKey}
+                  windowKind={pane.kind}
+                  foreground={focused}
+                  sessionUpdatedAt={sessions.find((session) => session.id === pane.id)?.updated_at ?? null}
+                  agents={agents}
+                  onActivity={() => updateDock((current) => markDockActivity(current, pane.id))}
+                  onRequestClassic={openClassic}
+                  onRequestCallie={() => {
+                    const callie = dock.windows.find((window) => window.kind === "callie")
+                    if (callie) updateDock((current) => focusDockWindow(current, callie.id))
+                    else setMenuFor(pane.id)
+                  }}
+                />
+              )}
+            </div>
+            <div
+              onPointerDown={startDrag(pane.id, "resize", rect)}
+              className="absolute -bottom-1 -right-1 h-5 w-5 cursor-nwse-resize"
+              title="Resize"
+            />
+          </div>
+        )
+      })}
+    </>
   )
 }
 
@@ -456,6 +748,16 @@ export function AssistantWindow({
   onQueueAttachment,
   onUpdateQueuedAttachment,
   applyCommands,
+  slot = "primary",
+  boundSessionId = null,
+  agentKey: agentKeyProp = "calliope",
+  windowKind,
+  foreground = true,
+  sessionUpdatedAt = null,
+  agents,
+  onActivity,
+  onRequestClassic,
+  onRequestCallie,
 }: AssistantWindowProps) {
   // Chips dim when their block leaves the canvas — the transcript visibly
   // decays where the desktop has moved on.
@@ -480,16 +782,40 @@ export function AssistantWindow({
   const [voiceScripts, setVoiceScripts] = useState<Record<string, string>>({})
   const [hoveredOriginal, setHoveredOriginal] = useState<string | null>(null)
   const [hydrated, setHydrated] = useState(false)
-  const [mode, setMode] = useState<AssistantChatMode>(() => loadAssistantChatMode())
+  const [mode, setMode] = useState<AssistantChatMode>(() => (
+    windowKind === "classic" ? "classic" : windowKind === "callie" ? "callie" : loadAssistantChatMode()
+  ))
   const [callieSessions, setCallieSessions] = useState<CalliopeSessionSummary[]>([])
   const [callieSessionId, setCallieSessionId] = useState<string | null>(null)
   const modeRef = useRef<AssistantChatMode>(mode)
   const callieSessionRef = useRef<string | null>(null)
-  const appliedCallsRef = useRef<Set<string>>(new Set())
   const turnAbortRef = useRef<AbortController | null>(null)
   const clientTurnRef = useRef<string | null>(null)
   const applyCommandsRef = useRef(applyCommands)
   applyCommandsRef.current = applyCommands
+  const foregroundRef = useRef(foreground)
+  foregroundRef.current = foreground
+  const onActivityRef = useRef(onActivity)
+  onActivityRef.current = onActivity
+
+  const takeCanvasCommands = useCallback((
+    batches: Array<{ callId: string; commands: Array<Record<string, unknown>> }>,
+    assistantId: string,
+  ) => {
+    for (const batch of batches) {
+      if (!claimCanvasCall(batch.callId, batch.commands)) continue
+      if (!foregroundRef.current) onActivityRef.current?.()
+      void applyCommandsRef.current(batch.commands as AssistantCommand[]).then((report) => {
+        setMessages((prev) => prev.map((message) => message.id === assistantId
+          ? {
+              ...message,
+              commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
+              report: [...(message.report ?? []), ...report],
+            }
+          : message))
+      })
+    }
+  }, [])
 
   // ── Voice ──────────────────────────────────────────────────────────
   const [voice, setVoice] = useState<VoiceSettings>(() => loadVoiceSettings())
@@ -587,13 +913,13 @@ export function AssistantWindow({
   // Auto-speak: when a new completed assistant reply lands and autoSpeak is on,
   // read it. Guarded by an id ref so re-renders don't re-trigger.
   useEffect(() => {
-    if (!voice.ttsEnabled || !voice.autoSpeak || busy) return
+    if (!foreground || !voice.ttsEnabled || !voice.autoSpeak || busy) return
     const last = messages[messages.length - 1]
     if (!last || last.role !== "assistant" || last.error) return
     if (spokenIdRef.current === last.id) return
     spokenIdRef.current = last.id
     void speakMessage(last.id, last.text)
-  }, [messages, busy, voice.ttsEnabled, voice.autoSpeak, speakMessage])
+  }, [messages, busy, foreground, voice.ttsEnabled, voice.autoSpeak, speakMessage])
 
   // Finish the current recording. `send` => transcribe and fire the turn with
   // no edit phase; otherwise the transcript lands in the draft for review.
@@ -723,14 +1049,17 @@ export function AssistantWindow({
     callieSessionRef.current = callieSessionId
   }, [callieSessionId])
 
-  // Classic keeps the homebase thread. Callie keeps one Calliope session per
-  // dock slot (the slot id is the seam a later multi-window dock will pass).
+  // Classic keeps the homebase thread. Each Callie pane is one session and
+  // reattaches a turn that was still running when the page refreshed.
   useEffect(() => {
     let cancelled = false
-    const stored = loadAssistantChatMode()
+    const stored = windowKind === "classic"
+      ? "classic"
+      : windowKind === "callie"
+        ? "callie"
+        : loadAssistantChatMode()
     setMode(stored)
     modeRef.current = stored
-    appliedCallsRef.current = new Set(loadAppliedDesktopCalls())
     if (stored === "classic") {
       const local = loadThreadLocal()
       if (local.length > 0) setMessages(local)
@@ -747,7 +1076,7 @@ export function AssistantWindow({
         cancelled = true
       }
     }
-    const savedId = loadCallieSessionId()
+    const savedId = boundSessionId || loadCallieSessionId(slot)
     setCallieSessionId(savedId)
     callieSessionRef.current = savedId
     if (savedId) setMessages(loadCallieTranscript(savedId))
@@ -755,28 +1084,38 @@ export function AssistantWindow({
     void listCalliopeSessions("datarabbit").then(async (sessions) => {
       if (cancelled) return
       setCallieSessions(sessions)
-      const current = savedId && sessions.some((session) => session.id === savedId)
-        ? savedId
-        : sessions[0]?.id ?? null
+      const current = boundSessionId
+        ? boundSessionId
+        : savedId && sessions.some((session) => session.id === savedId)
+          ? savedId
+          : sessions[0]?.id ?? null
       if (current !== savedId) {
         setCallieSessionId(current)
         callieSessionRef.current = current
-        if (current) saveCallieSessionId(current)
+        if (current) saveCallieSessionId(current, slot)
       }
       if (!current) {
         setHydrated(true)
         return
       }
       let transcript = loadCallieTranscript(current) as AssistantMessage[]
-      if (callieTranscriptIsPartial(transcript)) {
+      const summaryForStamp = sessions.find((session) => session.id === current)
+      const stale = transcriptNeedsServerRefresh(
+        loadCallieTranscriptStamp(current),
+        summaryForStamp?.updated_at,
+      )
+      if (callieTranscriptIsPartial(transcript) || stale) {
         try {
           const detail = await getCalliopeSession(current)
           const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
-          if (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript)) {
-            transcript = serverTranscript
-          } else if (!transcript.length && serverTranscript.length) {
-            transcript = serverTranscript
+          if (
+            (stale && serverTranscriptIsNewer(transcript, serverTranscript))
+            || (serverTranscript.length && !callieTranscriptIsPartial(serverTranscript))
+            || (!transcript.length && serverTranscript.length)
+          ) {
+            if (serverTranscript.length) transcript = serverTranscript
           }
+          saveCallieTranscriptStamp(current, detail.session.updated_at || summaryForStamp?.updated_at)
         } catch {
           // The door may be offline. The local transcript still lets the user switch modes.
         }
@@ -786,8 +1125,8 @@ export function AssistantWindow({
       saveCallieTranscript(current, transcript)
       setHydrated(true)
       const summary = sessions.find((session) => session.id === current)
-      const clientTurnId = summary?.active_turn_client_id
-      if (clientTurnId && summary?.active_turn_id) {
+      const clientTurnId = activeTurnToReattach(summary)
+      if (clientTurnId) {
         let assistantId = transcript[transcript.length - 1]?.role === "assistant" && !transcript[transcript.length - 1].text.trim()
           ? transcript[transcript.length - 1].id
           : ""
@@ -811,22 +1150,12 @@ export function AssistantWindow({
               setMessages((prev) => prev.map((message) => message.id === assistantId
                 ? { ...message, text: state.text, tools: state.tools, error: Boolean(state.error) }
                 : message))
-              for (const batch of state.commandBatches) {
-                if (!batch.callId || appliedCallsRef.current.has(batch.callId)) continue
-                appliedCallsRef.current.add(batch.callId)
-                rememberAppliedDesktopCall(batch.callId)
-                void applyCommandsRef.current(batch.commands as AssistantCommand[]).then((report) => {
-                  setMessages((prev) => prev.map((message) => message.id === assistantId
-                    ? {
-                        ...message,
-                        commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
-                        report: [...(message.report ?? []), ...report],
-                      }
-                    : message))
-                })
-              }
+              takeCanvasCommands(state.commandBatches, assistantId)
             },
           })
+          if (!cancelled && !foregroundRef.current && (result.text || result.commandBatches.length)) {
+            onActivityRef.current?.()
+          }
           if (!cancelled) {
             setMessages((prev) => {
               const next = prev.map((message) => message.id === assistantId
@@ -851,7 +1180,30 @@ export function AssistantWindow({
       cancelled = true
       turnAbortRef.current?.abort()
     }
-  }, [])
+  }, [boundSessionId, slot, windowKind, takeCanvasCommands])
+
+  // A turn finished in another client moves updated_at and lights the unread
+  // dot. The local cache can already look complete, so catch up when that
+  // stamp changes — on the session event and again when the pane is focused.
+  useEffect(() => {
+    if (windowKind === "classic" || !boundSessionId || !sessionUpdatedAt) return
+    if (busy) return
+    if (!transcriptNeedsServerRefresh(loadCallieTranscriptStamp(boundSessionId), sessionUpdatedAt)) return
+    let cancelled = false
+    void getCalliopeSession(boundSessionId).then((detail) => {
+      if (cancelled) return
+      const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
+      const stamp = detail.session.updated_at || sessionUpdatedAt
+      if (serverTranscript.length && serverTranscriptIsNewer(messagesRef.current, serverTranscript)) {
+        setMessages(serverTranscript)
+        saveCallieTranscript(boundSessionId, serverTranscript)
+      }
+      saveCallieTranscriptStamp(boundSessionId, stamp)
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [boundSessionId, sessionUpdatedAt, foreground, busy, windowKind])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -1042,14 +1394,14 @@ export function AssistantWindow({
       let sessionId = callieSessionRef.current
       if (!sessionId) {
         const created = await createCalliopeSession({
-          title: "desktop",
-          agentKey: "calliope",
+          title: agentKeyProp && agentKeyProp !== "calliope" ? agentKeyProp : "desktop",
+          agentKey: agentKeyProp || "calliope",
           originClient: "datarabbit",
         })
         sessionId = created.id
         setCallieSessionId(sessionId)
         callieSessionRef.current = sessionId
-        saveCallieSessionId(sessionId)
+        saveCallieSessionId(sessionId, slot)
         setCallieSessions((prev) => [created, ...prev.filter((session) => session.id !== created.id)])
       }
       const context = buildAssistantDesktopContext(
@@ -1077,9 +1429,8 @@ export function AssistantWindow({
             error: Boolean(state.error),
           })
           for (const batch of state.commandBatches) {
-            if (!batch.callId || appliedCallsRef.current.has(batch.callId)) continue
-            appliedCallsRef.current.add(batch.callId)
-            rememberAppliedDesktopCall(batch.callId)
+            if (!claimCanvasCall(batch.callId, batch.commands)) continue
+            if (!foregroundRef.current) onActivityRef.current?.()
             void applyCommands(batch.commands as AssistantCommand[]).then((report) => {
               lastReportRef.current = report.length > 0 ? report : lastReportRef.current
               setMessages((prev) => prev.map((message) => {
@@ -1094,6 +1445,7 @@ export function AssistantWindow({
           }
         },
       })
+      if (!foregroundRef.current && (result.text || result.commandBatches.length)) onActivityRef.current?.()
       patchAssistant(assistantMsg.id, {
         text: result.text || result.error || "",
         error: Boolean(result.error) && !result.text,
@@ -1116,7 +1468,7 @@ export function AssistantWindow({
       setBusy(false)
       inputRef.current?.view?.focus()
     }
-  }, [draft, queuedAttachments, busy, applyCommands, getExecutionObservations, onConsumeQueuedAttachments, patchAssistant])
+  }, [draft, queuedAttachments, busy, applyCommands, getExecutionObservations, onConsumeQueuedAttachments, patchAssistant, agentKeyProp, slot])
 
   const stopCallie = useCallback(() => {
     turnAbortRef.current?.abort()
@@ -1128,6 +1480,14 @@ export function AssistantWindow({
 
   const switchMode = useCallback((next: AssistantChatMode) => {
     if (busy || next === mode) return
+    if (windowKind === "callie" && next === "classic") {
+      onRequestClassic?.()
+      return
+    }
+    if (windowKind === "classic" && next === "callie") {
+      onRequestCallie?.()
+      return
+    }
     setMode(next)
     modeRef.current = next
     saveAssistantChatMode(next)
@@ -1143,18 +1503,18 @@ export function AssistantWindow({
       })
       return
     }
-    const saved = loadCallieSessionId()
+    const saved = boundSessionId || loadCallieSessionId(slot)
     setCallieSessionId(saved)
     callieSessionRef.current = saved
     setMessages(saved ? loadCallieTranscript(saved) as AssistantMessage[] : [])
     void listCalliopeSessions("datarabbit").then((sessions) => setCallieSessions(sessions)).catch(() => {})
-  }, [busy, mode])
+  }, [busy, mode, windowKind, onRequestClassic, onRequestCallie, boundSessionId, slot])
 
   const openCallieSession = useCallback(async (sessionId: string) => {
     if (busy) return
     setCallieSessionId(sessionId)
     callieSessionRef.current = sessionId
-    saveCallieSessionId(sessionId)
+    saveCallieSessionId(sessionId, slot)
     const local = loadCallieTranscript(sessionId)
     if (local.length > 0) {
       setMessages(local as AssistantMessage[])
@@ -1168,7 +1528,7 @@ export function AssistantWindow({
     } catch (err) {
       setMessages([newAssistantMessage("assistant", err instanceof Error ? err.message : "Could not open that session.", { error: true })])
     }
-  }, [busy])
+  }, [busy, slot])
 
   const startNewCallieSession = useCallback(async () => {
     if (busy) return
@@ -1213,7 +1573,12 @@ export function AssistantWindow({
             {choice === "callie" ? "Callie" : "Desktop (classic)"}
           </button>
         ))}
-        {mode === "callie" ? (
+        {mode === "callie" && boundSessionId ? (
+          <span className="ml-auto max-w-[46%] truncate text-[10px] text-chrome-text/60">
+            {agents?.find((agent) => agent.key === agentKeyProp)?.name
+              || (agentKeyProp && agentKeyProp !== "calliope" ? agentKeyProp : "Callie")}
+          </span>
+        ) : mode === "callie" ? (
           <select
             aria-label="Callie session"
             className="ml-auto max-w-[46%] truncate rounded-full border border-chrome-border/50 bg-transparent px-2 py-0.5 text-[10px] text-chrome-text/70"

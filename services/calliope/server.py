@@ -22895,7 +22895,9 @@ def _datarabbit_desktop_tool(commands):
                 "FROM rvbbit.calliope_sessions WHERE hermes_session_id=%s",
                 (authorization.session_ref,),
             ).fetchone()
-            if not row or str(row.get("origin_client") or "") != "datarabbit":
+            # Origin is the gate. The Hermes profile (Callie or any specialist
+            # the dock opened this session with) is not.
+            if not row or not datarabbit_desktop.desktop_origin_allowed(row.get("origin_client")):
                 return {"ok": False, "commands": [], "rejected": [], "error": {
                     "code": "DATARABBIT_SESSION_REQUIRED",
                     "message": "This session was not opened from DataRabbit.",
