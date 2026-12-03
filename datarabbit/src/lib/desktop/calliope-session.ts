@@ -12,6 +12,7 @@
  */
 
 import type { AssistantCommand } from "./assistant"
+import { agentTurnLabel } from "./calliope-collab"
 import {
   emptyTurnStreamState,
   parseSseBuffer,
@@ -36,8 +37,29 @@ export function saveAssistantChatMode(mode: AssistantChatMode): void {
 }
 const SLOT_KEY = "rvbbit-lens.assistant.calliope-slot.v1"
 const APPLIED_KEY = "rvbbit-lens.assistant.calliope-applied.v1"
+const AMBIENT_KEY = "rvbbit-lens.assistant.calliope-ambient.v1"
 const TRANSCRIPT_KEY = "rvbbit-lens.assistant.calliope-transcript.v1"
 const TRANSCRIPT_STAMP_KEY = "rvbbit-lens.assistant.calliope-transcript-stamp.v1"
+
+export interface SpecialistThreadSummary {
+  thread_id: string
+  status?: string
+  objective?: string
+  round_count?: number
+  last_run_id?: string
+  last_run_status?: string
+  updated_at?: string
+  specialist?: { key?: string; name?: string; profile?: string }
+}
+
+export interface CollaborationCost {
+  tokens?: number
+  input_tokens?: number
+  output_tokens?: number
+  agents?: number
+  usd?: number
+  root_turn_id?: string | null
+}
 
 export interface CalliopeSessionSummary {
   id: string
@@ -47,6 +69,8 @@ export interface CalliopeSessionSummary {
   updated_at?: string
   active_turn_id?: string | null
   active_turn_client_id?: string | null
+  specialist_threads?: SpecialistThreadSummary[]
+  collaboration?: CollaborationCost
 }
 
 export interface CalliopeAgent {
@@ -88,8 +112,11 @@ export interface CalliopeTurnRecord {
   assistant_message?: string | null
   status?: string
   error?: string | null
+  turn_kind?: string
+  author_display_name?: string
+  author?: { display_name?: string }
   response_receipt?: {
-    desktop_commands?: Array<{ call_id?: string; commands?: AssistantCommand[] }>
+    desktop_commands?: Array<{ call_id?: string; commands?: AssistantCommand[]; agent?: { key?: string; name?: string } | null }>
   }
 }
 
@@ -101,6 +128,8 @@ export interface CallieTranscriptMessage {
   commands?: AssistantCommand[]
   tools?: CalliopeToolRow[]
   error?: boolean
+  agentLabel?: string
+  agentKind?: "reply" | "question" | "failed" | "note"
 }
 
 export class CalliopeSessionError extends Error {
@@ -199,6 +228,7 @@ export interface StreamTurnOptions {
   clientTurnId: string
   clientContext?: Record<string, unknown> | null
   attachments?: Array<{ name?: string; data_url: string }>
+  agentMentions?: string[]
   reattach?: boolean
   signal?: AbortSignal
   onUpdate?: (state: TurnStreamState) => void
@@ -229,6 +259,7 @@ export async function streamCalliopeTurn(options: StreamTurnOptions): Promise<Tu
             addressed_to: "callie",
             ...(options.clientContext ? { client_context: options.clientContext } : {}),
             ...(options.attachments?.length ? { attachments: options.attachments } : {}),
+            ...(options.agentMentions?.length ? { agent_mentions: options.agentMentions } : {}),
           }),
     })
     if (response.status === 202) {
@@ -409,8 +440,15 @@ export function messagesFromTurns(turns: CalliopeTurnRecord[]): CallieTranscript
   const messages: CallieTranscriptMessage[] = []
   turns.forEach((turn, index) => {
     const at = index
+    const agent = agentTurnLabel(turn)
     if (typeof turn.user_message === "string" && turn.user_message.trim()) {
-      messages.push({ id: `${turn.id || index}:user`, role: "user", text: turn.user_message, at })
+      messages.push({
+        id: `${turn.id || index}:user`,
+        role: "user",
+        text: turn.user_message,
+        at,
+        ...(agent ? { agentLabel: agent.label, agentKind: agent.kind } : {}),
+      })
     }
     const reply = typeof turn.assistant_message === "string" ? turn.assistant_message : ""
     const commands = (turn.response_receipt?.desktop_commands || [])
@@ -427,4 +465,115 @@ export function messagesFromTurns(turns: CalliopeTurnRecord[]): CallieTranscript
     }
   })
   return messages
+}
+
+export async function getCalliopeTurnEvents(sessionId: string, turnId: string): Promise<Array<{
+  sequence: number
+  event_type: string
+  payload: Record<string, unknown>
+}>> {
+  const response = await fetch(
+    `${API}/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/events`,
+    { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" } },
+  )
+  if (!response.ok) throw await readError(response)
+  const body = await response.json() as { events?: Array<{ sequence?: number; event_type?: string; payload?: Record<string, unknown> }> }
+  return (body.events || []).map((event) => ({
+    sequence: typeof event.sequence === "number" ? event.sequence : 0,
+    event_type: typeof event.event_type === "string" ? event.event_type : "",
+    payload: event.payload && typeof event.payload === "object" ? event.payload : {},
+  }))
+}
+
+export async function putDesktopContext(sessionId: string, context: Record<string, unknown>, rev?: number): Promise<void> {
+  const response = await fetch(`${API}/${encodeURIComponent(sessionId)}/desktop-context`, {
+    method: "PUT",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      ...(typeof rev === "number" ? { "If-Match": String(rev) } : {}),
+    },
+    body: JSON.stringify({ context }),
+  })
+  if (!response.ok && response.status !== 409) throw await readError(response)
+}
+
+export async function postDesktopApplyReport(
+  sessionId: string,
+  callId: string,
+  report: Array<{ op: string; status: string; target?: string; detail?: string }>,
+): Promise<void> {
+  const response = await fetch(`${API}/${encodeURIComponent(sessionId)}/desktop-apply-report`, {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ call_id: callId, report }),
+  })
+  if (!response.ok) throw await readError(response)
+}
+
+export async function stopCalliopeSpecialistRun(sessionId: string, runId: string): Promise<void> {
+  const response = await fetch(
+    `${API}/${encodeURIComponent(sessionId)}/specialist-runs/${encodeURIComponent(runId)}/stop`,
+    { method: "POST", credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" } },
+  )
+  if (!response.ok && response.status !== 404) throw await readError(response)
+}
+
+export async function getSpecialistThread(threadId: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`/api/calliope/specialist-threads/${encodeURIComponent(threadId)}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  })
+  if (!response.ok) throw await readError(response)
+  const body = await response.json() as { thread?: Record<string, unknown> }
+  return body.thread || {}
+}
+
+export function loadAmbientWatermarks(sessionId: string): Record<string, number> {
+  if (typeof window === "undefined" || !sessionId) return {}
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(AMBIENT_KEY) || "{}") as Record<string, Record<string, number>>
+    const marks = parsed[sessionId]
+    if (!marks || typeof marks !== "object") return {}
+    const out: Record<string, number> = {}
+    for (const [turnId, sequence] of Object.entries(marks)) {
+      if (typeof sequence === "number") out[turnId] = sequence
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function saveAmbientWatermark(sessionId: string, turnId: string, sequence: number): void {
+  if (typeof window === "undefined" || !sessionId || !turnId) return
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(AMBIENT_KEY) || "{}") as Record<string, Record<string, number>>
+    const marks = parsed[sessionId] && typeof parsed[sessionId] === "object" ? parsed[sessionId] : {}
+    marks[turnId] = sequence
+    parsed[sessionId] = marks
+    window.localStorage.setItem(AMBIENT_KEY, JSON.stringify(parsed))
+  } catch {
+    // best-effort
+  }
+}
+
+export function sessionHasAmbientWatermark(sessionId: string): boolean {
+  if (typeof window === "undefined") return false
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(AMBIENT_KEY) || "{}") as Record<string, unknown>
+    return Object.prototype.hasOwnProperty.call(parsed, sessionId)
+  } catch {
+    return false
+  }
+}
+
+export function rememberAmbientSession(sessionId: string): void {
+  if (sessionHasAmbientWatermark(sessionId)) return
+  saveAmbientWatermark(sessionId, "_primed", 0)
 }

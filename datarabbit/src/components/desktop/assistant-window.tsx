@@ -46,19 +46,27 @@ import {
   CALLIE_AGENT,
   createCalliopeSession,
   getCalliopeSession,
+  getCalliopeTurnEvents,
   listCalliopeAgents,
   listCalliopeSessions,
+  loadAmbientWatermarks,
   loadAppliedDesktopCalls,
   loadAssistantChatMode,
   loadCallieSessionId,
   loadCallieTranscript,
   loadCallieTranscriptStamp,
   messagesFromTurns,
+  postDesktopApplyReport,
+  putDesktopContext,
+  rememberAmbientSession,
   rememberAppliedDesktopCall,
+  saveAmbientWatermark,
   saveAssistantChatMode,
   saveCallieSessionId,
   saveCallieTranscript,
   saveCallieTranscriptStamp,
+  sessionHasAmbientWatermark,
+  stopCalliopeSpecialistRun,
   stopCalliopeTurn,
   streamCalliopeTurn,
   type AssistantChatMode,
@@ -66,6 +74,15 @@ import {
   type CalliopeSessionSummary,
 } from "@/lib/desktop/calliope-session"
 import { assistantTextForDisplay, serverTranscriptIsNewer, transcriptNeedsServerRefresh } from "@/lib/desktop/calliope-turn"
+import {
+  agentMentionsForDraft,
+  formatCollaborationCost,
+  liveSpecialistRuns,
+  mentionQuery,
+  selectAmbientCommands,
+  specialistMentionHint,
+} from "@/lib/desktop/calliope-collab"
+import { ThreadPane } from "./thread-pane"
 import {
   CLASSIC_WINDOW_ID,
   activeTurnToReattach,
@@ -131,11 +148,13 @@ interface AssistantWindowProps {
   slot?: string
   boundSessionId?: string | null
   agentKey?: string
-  windowKind?: "callie" | "classic"
+  windowKind?: "callie" | "classic" | "thread"
   foreground?: boolean
   /** Session row updated_at from the dock's session-events refresh. */
   sessionUpdatedAt?: string | null
+  sessionSummary?: CalliopeSessionSummary | null
   agents?: CalliopeAgent[]
+  onOpenThread?: (thread: { threadId: string; parentSessionId: string; title: string; agentKey: string }) => void
   onActivity?: () => void
   onRequestClassic?: () => void
   onRequestCallie?: () => void
@@ -144,15 +163,23 @@ interface AssistantWindowProps {
 const claimedDesktopCalls = createClaimStore()
 let claimsHydrated = false
 
+function hydrateClaims(): void {
+  if (claimsHydrated) return
+  for (const id of loadAppliedDesktopCalls()) claimedDesktopCalls.add(id)
+  claimsHydrated = true
+}
+
 function claimCanvasCall(callId: string, commands: unknown): boolean {
-  if (!claimsHydrated) {
-    for (const id of loadAppliedDesktopCalls()) claimedDesktopCalls.add(id)
-    claimsHydrated = true
-  }
+  hydrateClaims()
   const key = desktopCallKey(callId, commands)
   const won = claimDesktopCall(key, claimedDesktopCalls)
   if (won) rememberAppliedDesktopCall(key)
   return won
+}
+
+function desktopCallAlreadyClaimed(callId: string): boolean {
+  hydrateClaims()
+  return claimedDesktopCalls.has(desktopCallKey(callId, []))
 }
 
 function callieTranscriptIsPartial(messages: AssistantMessage[]): boolean {
@@ -638,7 +665,13 @@ export function AssistantDock({
               />
             ) : null}
             <div className="min-h-0 flex-1">
-              {launched ? null : (
+              {launched ? null : pane.kind === "thread" ? (
+                <ThreadPane
+                  threadId={pane.id.replace(/^thread:/, "")}
+                  title={pane.title}
+                  onBack={() => updateDock((current) => focusDockWindow(current, pane.parentSessionId || current.windows.find((window) => window.kind === "callie")?.id || pane.id))}
+                />
+              ) : (
                 <AssistantWindow
                   {...windowProps}
                   applyCommands={applySerialized}
@@ -649,7 +682,16 @@ export function AssistantDock({
                   windowKind={pane.kind}
                   foreground={focused}
                   sessionUpdatedAt={sessions.find((session) => session.id === pane.id)?.updated_at ?? null}
+                  sessionSummary={sessions.find((session) => session.id === pane.id) ?? null}
                   agents={agents}
+                  onOpenThread={(thread) => updateDock((current) => openDockWindow(current, {
+                    id: `thread:${thread.threadId}`,
+                    kind: "thread",
+                    agentKey: thread.agentKey || "calliope",
+                    title: `Callie → ${thread.title}`,
+                    rect: null,
+                    parentSessionId: thread.parentSessionId || pane.id,
+                  }))}
                   onActivity={() => updateDock((current) => markDockActivity(current, pane.id))}
                   onRequestClassic={openClassic}
                   onRequestCallie={() => {
@@ -754,7 +796,9 @@ export function AssistantWindow({
   windowKind,
   foreground = true,
   sessionUpdatedAt = null,
+  sessionSummary = null,
   agents,
+  onOpenThread,
   onActivity,
   onRequestClassic,
   onRequestCallie,
@@ -765,6 +809,7 @@ export function AssistantWindow({
     allWindows.map((w) => assistantBlockName(w).toLowerCase()),
   )
   const [messages, setMessages] = useState<AssistantMessage[]>([])
+  const [notice, setNotice] = useState<string | null>(null)
   const [draft, setDraft] = useState("")
   const [markupTarget, setMarkupTarget] = useState<AssistantImageAttachment | null>(null)
   const [busy, setBusy] = useState(false)
@@ -793,19 +838,27 @@ export function AssistantWindow({
   const clientTurnRef = useRef<string | null>(null)
   const applyCommandsRef = useRef(applyCommands)
   applyCommandsRef.current = applyCommands
+  const lastReportRef = useRef<AssistantApplyResult[] | null>(null)
   const foregroundRef = useRef(foreground)
   foregroundRef.current = foreground
   const onActivityRef = useRef(onActivity)
   onActivityRef.current = onActivity
 
   const takeCanvasCommands = useCallback((
-    batches: Array<{ callId: string; commands: Array<Record<string, unknown>> }>,
+    batches: Array<{ callId: string; commands: Array<Record<string, unknown>>; agent?: { key: string; name: string } | null }>,
     assistantId: string,
   ) => {
+    const sessionId = callieSessionRef.current
     for (const batch of batches) {
       if (!claimCanvasCall(batch.callId, batch.commands)) continue
       if (!foregroundRef.current) onActivityRef.current?.()
-      void applyCommandsRef.current(batch.commands as AssistantCommand[]).then((report) => {
+      if (batch.agent?.name) {
+        setNotice(`${batch.agent.name} updated the desktop (${batch.commands.length} ${batch.commands.length === 1 ? "op" : "ops"})`)
+      }
+      void applyCommandsRef.current(batch.commands as AssistantCommand[], {
+        agent: batch.agent ?? null,
+        callId: batch.callId,
+      }).then((report) => {
         setMessages((prev) => prev.map((message) => message.id === assistantId
           ? {
               ...message,
@@ -813,6 +866,15 @@ export function AssistantWindow({
               report: [...(message.report ?? []), ...report],
             }
           : message))
+        lastReportRef.current = report.length > 0 ? report : lastReportRef.current
+        if (sessionId) {
+          void postDesktopApplyReport(sessionId, batch.callId, report.map((item) => ({
+            op: item.op,
+            status: item.status,
+            target: item.target,
+            detail: item.detail,
+          }))).catch(() => {})
+        }
       })
     }
   }, [])
@@ -1019,7 +1081,6 @@ export function AssistantWindow({
     window.addEventListener("keydown", onKey, true)
     return () => window.removeEventListener("keydown", onKey, true)
   }, [recording, finishRecording, cancelRecording])
-  const lastReportRef = useRef<AssistantApplyResult[] | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<ReactCodeMirrorRef | null>(null)
   // Fresh slate: hide everything at or before this timestamp from the
@@ -1190,7 +1251,7 @@ export function AssistantWindow({
     if (busy) return
     if (!transcriptNeedsServerRefresh(loadCallieTranscriptStamp(boundSessionId), sessionUpdatedAt)) return
     let cancelled = false
-    void getCalliopeSession(boundSessionId).then((detail) => {
+    void getCalliopeSession(boundSessionId).then(async (detail) => {
       if (cancelled) return
       const serverTranscript = messagesFromTurns(detail.turns) as AssistantMessage[]
       const stamp = detail.session.updated_at || sessionUpdatedAt
@@ -1199,11 +1260,55 @@ export function AssistantWindow({
         saveCallieTranscript(boundSessionId, serverTranscript)
       }
       saveCallieTranscriptStamp(boundSessionId, stamp)
+      const primed = sessionHasAmbientWatermark(boundSessionId)
+      const marks = loadAmbientWatermarks(boundSessionId)
+      const recent = detail.turns.filter((turn) => turn.id && (turn.status === "complete" || turn.status === "partial")).slice(-8)
+      for (const turn of recent) {
+        if (cancelled || !turn.id) continue
+        let events: Array<{ sequence: number; event_type: string; payload: Record<string, unknown> }> = []
+        try {
+          events = await getCalliopeTurnEvents(boundSessionId, turn.id)
+        } catch {
+          continue
+        }
+        const known = Object.prototype.hasOwnProperty.call(marks, turn.id)
+        const afterSequence = primed ? (known ? marks[turn.id] : 0) : null
+        const selected = selectAmbientCommands(events, {
+          turnId: turn.id,
+          afterSequence,
+          claimHas: desktopCallAlreadyClaimed,
+        })
+        if (primed && selected.batches.length) {
+          const who = selected.batches.find((batch) => batch.agent?.name)?.agent?.name
+          if (who) setNotice(`${who} updated the desktop`)
+          takeCanvasCommands(selected.batches, `ambient-${turn.id}`)
+        }
+        saveAmbientWatermark(boundSessionId, turn.id, selected.nextSequence)
+      }
+      if (!primed) rememberAmbientSession(boundSessionId)
     }).catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [boundSessionId, sessionUpdatedAt, foreground, busy, windowKind])
+  }, [boundSessionId, sessionUpdatedAt, foreground, busy, windowKind, takeCanvasCommands])
+
+  useEffect(() => {
+    if (windowKind !== "callie" || mode !== "callie") return
+    const sessionId = callieSessionRef.current
+    if (!sessionId) return
+    const timer = window.setTimeout(() => {
+      const context = buildAssistantDesktopContext(
+        windowsRef.current,
+        paramsRef.current,
+        schemaRef.current,
+        lastReportRef.current,
+        getExecutionObservations(),
+        focusedRef.current,
+      )
+      void putDesktopContext(sessionId, context).catch(() => {})
+    }, 2000)
+    return () => window.clearTimeout(timer)
+  }, [allWindows, params, schema, windowKind, mode, callieSessionId, getExecutionObservations])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -1412,11 +1517,15 @@ export function AssistantWindow({
         getExecutionObservations(),
         focusedRef.current,
       )
+      const mentions = agentKeyProp && agentKeyProp !== "calliope"
+        ? []
+        : agentMentionsForDraft(text, agents && agents.length ? agents : [CALLIE_AGENT])
       const result = await streamCalliopeTurn({
         sessionId,
         message: text,
         clientTurnId,
         clientContext: context,
+        agentMentions: mentions,
         attachments: pendingAttachments.map((attachment) => ({
           name: attachment.name,
           data_url: attachment.dataUrl,
@@ -1426,23 +1535,10 @@ export function AssistantWindow({
           patchAssistant(assistantMsg.id, {
             text: state.text,
             tools: state.tools,
+            specialists: state.specialists,
             error: Boolean(state.error),
           })
-          for (const batch of state.commandBatches) {
-            if (!claimCanvasCall(batch.callId, batch.commands)) continue
-            if (!foregroundRef.current) onActivityRef.current?.()
-            void applyCommands(batch.commands as AssistantCommand[]).then((report) => {
-              lastReportRef.current = report.length > 0 ? report : lastReportRef.current
-              setMessages((prev) => prev.map((message) => {
-                if (message.id !== assistantMsg.id) return message
-                return {
-                  ...message,
-                  commands: [...(message.commands ?? []), ...(batch.commands as AssistantCommand[])],
-                  report: [...(message.report ?? []), ...report],
-                }
-              }))
-            })
-          }
+          takeCanvasCommands(state.commandBatches, assistantMsg.id)
         },
       })
       if (!foregroundRef.current && (result.text || result.commandBatches.length)) onActivityRef.current?.()
@@ -1468,15 +1564,21 @@ export function AssistantWindow({
       setBusy(false)
       inputRef.current?.view?.focus()
     }
-  }, [draft, queuedAttachments, busy, applyCommands, getExecutionObservations, onConsumeQueuedAttachments, patchAssistant, agentKeyProp, slot])
+  }, [draft, queuedAttachments, busy, applyCommands, getExecutionObservations, onConsumeQueuedAttachments, patchAssistant, agentKeyProp, slot, agents, takeCanvasCommands])
 
   const stopCallie = useCallback(() => {
     turnAbortRef.current?.abort()
     const sessionId = callieSessionRef.current
     if (sessionId) {
-      void stopCalliopeTurn(sessionId, { clientTurnId: clientTurnRef.current }).catch(() => {})
+      void stopCalliopeTurn(sessionId, {
+        turnId: sessionSummary?.active_turn_id,
+        clientTurnId: clientTurnRef.current,
+      }).catch(() => {})
+      for (const run of liveSpecialistRuns(sessionSummary?.specialist_threads)) {
+        void stopCalliopeSpecialistRun(sessionId, run.runId).catch(() => {})
+      }
     }
-  }, [])
+  }, [sessionSummary])
 
   const switchMode = useCallback((next: AssistantChatMode) => {
     if (busy || next === mode) return
@@ -1703,7 +1805,12 @@ export function AssistantWindow({
             </button>
           ) : null}
           {messages.map((m, messageIndex) =>
-            slateAt != null && m.at <= slateAt ? null : m.role === "user" ? (
+            slateAt != null && m.at <= slateAt ? null : m.agentLabel ? (
+              <div key={m.id} className="mr-8 rounded-xl border border-main/25 px-3 py-2 text-[12.5px]">
+                <div className="text-[10px] uppercase tracking-wide text-main/70">{m.agentLabel}</div>
+                <div className="mt-1 whitespace-pre-wrap text-foreground/85">{assistantTextForDisplay(m.text)}</div>
+              </div>
+            ) : m.role === "user" ? (
               <div key={m.id} className="flex justify-end">
                 <div
                   className="max-w-[82%] rounded-2xl rounded-br-sm px-3.5 py-2 text-[13px] leading-relaxed"
@@ -1757,6 +1864,39 @@ export function AssistantWindow({
                         display
                       )
                     })()}
+                    {m.specialists?.length ? (
+                      <div className="mt-2 flex flex-col gap-1.5">
+                        {m.specialists.map((card) => (
+                          <div key={card.runId || card.threadId} className="rounded-lg border border-chrome-border/50 px-2 py-1.5">
+                            <div className="flex items-center gap-2 text-[11px]">
+                              <span className="font-medium">Callie → {card.specialist.name || card.specialist.key}</span>
+                              <span className="text-chrome-text/50">round {card.round} · {card.status}</span>
+                              {card.threadId && onOpenThread ? (
+                                <button
+                                  type="button"
+                                  className="ml-auto text-main/80 hover:text-main"
+                                  onClick={() => onOpenThread({
+                                    threadId: card.threadId,
+                                    parentSessionId: boundSessionId || callieSessionId || "",
+                                    title: card.specialist.name || "Thread",
+                                    agentKey: card.specialist.key,
+                                  })}
+                                >
+                                  Open thread
+                                </button>
+                              ) : null}
+                            </div>
+                            {card.progress ? <div className="mt-1 truncate text-[11px] text-chrome-text/70">{card.progress}</div> : null}
+                            {card.tools.map((tool) => (
+                              <div key={tool.callId} className="truncate text-[10.5px] text-chrome-text/55">
+                                {tool.status === "failed" ? "✕" : tool.status === "running" ? "…" : "✓"} {tool.name}
+                              </div>
+                            ))}
+                            {card.reply ? <div className="mt-1 whitespace-pre-wrap text-[12px]">{card.reply}</div> : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                     {m.tools?.length ? (
                       <div className="mt-1.5 flex flex-col gap-0.5">
                         {m.tools.map((tool) => (
@@ -2068,14 +2208,37 @@ export function AssistantWindow({
                       : "connect to a database first"
               }
             />
-            {mode === "callie" && busy ? (
+            {mode === "callie" && formatCollaborationCost(sessionSummary?.collaboration) ? (
+              <div className="mb-1 text-[10px] text-chrome-text/55">{formatCollaborationCost(sessionSummary?.collaboration)}</div>
+            ) : null}
+            {notice ? <div className="mb-1 text-[10px] text-main/80">{notice}</div> : null}
+            {mode === "callie" && mentionQuery(draft) !== null && (!agentKeyProp || agentKeyProp === "calliope") ? (
+              <div className="mb-1 flex flex-wrap gap-1">
+                {(agents || []).filter((agent) => !agent.primary && agent.key !== "calliope" && (
+                  !mentionQuery(draft) || agent.key.includes(mentionQuery(draft) || "") || agent.name.toLowerCase().includes(mentionQuery(draft) || "")
+                )).slice(0, 8).map((agent) => (
+                  <button
+                    key={agent.key}
+                    type="button"
+                    className="rounded-full border border-chrome-border/60 px-2 py-0.5 text-[10px]"
+                    onClick={() => setDraft((current) => current.replace(/@([a-z0-9-]*)$/i, `@${agent.key} `))}
+                  >
+                    @{agent.key}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {mode === "callie" && specialistMentionHint(agentKeyProp) && draft.includes("@") ? (
+              <div className="mb-1 text-[10px] text-chrome-text/60">{specialistMentionHint(agentKeyProp)}</div>
+            ) : null}
+            {mode === "callie" && (busy || liveSpecialistRuns(sessionSummary?.specialist_threads).length > 0) ? (
               <button
                 type="button"
                 onClick={stopCallie}
-                title="Stop Callie"
+                title={busy ? "Stop Callie" : "Stop agents"}
                 className="mb-1 rounded-full border border-main/40 px-2 py-1 text-[10px] text-main/80 hover:text-main"
               >
-                Stop
+                {busy ? "Stop" : "Stop agents"}
               </button>
             ) : null}
             {sttReady(voice) ? (

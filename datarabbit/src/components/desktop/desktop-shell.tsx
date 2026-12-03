@@ -3614,7 +3614,20 @@ export function DesktopShell() {
                   sql,
                   origin: "derived",
                   autoRun: true,
-                  reactive: { blockName: name, sourceSql: sql, version: 1 },
+                  reactive: {
+                    blockName: name,
+                    sourceSql: sql,
+                    version: 1,
+                    ...(options?.agent?.key
+                      ? {
+                          createdBy: {
+                            agent: { key: options.agent.key, name: options.agent.name },
+                            callId: options.callId || "",
+                            at: new Date().toISOString(),
+                          },
+                        }
+                      : {}),
+                  },
                   ...(appSpec
                     ? {
                         htmlBlock: {
@@ -3666,8 +3679,16 @@ export function DesktopShell() {
               const patchAppSql = patchApp ? buildHtmlBlockSql(patchApp) : undefined
               updatePayload(target.id, (p) => {
                 const dp = p as DataPayload
+                const editedBy = options?.agent?.key
+                  ? {
+                      agent: { key: options.agent.key, name: options.agent.name },
+                      callId: options.callId || "",
+                      at: new Date().toISOString(),
+                    }
+                  : undefined
                 return {
                   ...dp,
+                  ...(editedBy && dp.reactive ? { reactive: { ...dp.reactive, lastEditedBy: editedBy } } : {}),
                   ...(patch.title ? { title: patch.title } : {}),
                   ...(patch.sql ? { sql: patch.sql } : {}),
                   ...(patchApp

@@ -20,10 +20,12 @@ export interface DockRect {
 
 export interface DockWindowRecord {
   id: string
-  kind: "callie" | "classic"
+  kind: "callie" | "classic" | "thread"
   agentKey: string
   title: string
   rect: DockRect | null
+  /** Parent Callie session for a read-only specialist thread pane. */
+  parentSessionId?: string
 }
 
 export interface DockWindowsState {
@@ -40,6 +42,7 @@ export interface SessionFingerprintSource {
   active_turn_id?: string | null
   specialist_key?: string | null
   title?: string | null
+  specialist_threads?: Array<{ thread_id?: string; last_run_status?: string; updated_at?: string }>
 }
 
 export function emptyDockWindows(): DockWindowsState {
@@ -110,19 +113,21 @@ export function normalizeDockWindows(value: unknown): DockWindowsState {
     if (windows.length >= MAX_DOCK_WINDOWS) break
     if (!item || typeof item !== "object") continue
     const record = item as Record<string, unknown>
-    const kind = record.kind === "classic" ? "classic" : "callie"
+    const kind = record.kind === "classic" ? "classic" : record.kind === "thread" ? "thread" : "callie"
     const id = kind === "classic" ? CLASSIC_WINDOW_ID : cleanId(record.id)
     if (!id || seen.has(id) || (kind === "classic" && seen.has(CLASSIC_WINDOW_ID))) continue
     seen.add(id)
     const agentKey = kind === "classic"
       ? "classic"
       : cleanId(record.agentKey).toLowerCase() || "calliope"
+    const parentSessionId = kind === "thread" ? cleanId(record.parentSessionId) : ""
     windows.push({
       id,
       kind,
       agentKey,
-      title: cleanTitle(record.title, kind === "classic" ? "Desktop (classic)" : "Callie"),
+      title: cleanTitle(record.title, kind === "classic" ? "Desktop (classic)" : kind === "thread" ? "Thread" : "Callie"),
       rect: cleanRect(record.rect),
+      ...(parentSessionId ? { parentSessionId } : {}),
     })
   }
   const openIds = new Set(windows.map((window) => window.id))
@@ -197,7 +202,10 @@ export function markDockActivity(state: DockWindowsState, sessionId: string): Do
 }
 
 export function sessionFingerprint(session: SessionFingerprintSource): string {
-  return `${session.updated_at ?? ""}|${session.active_turn_id ?? ""}`
+  const threads = (session.specialist_threads || [])
+    .map((thread) => `${thread.thread_id ?? ""}:${thread.last_run_status ?? ""}:${thread.updated_at ?? ""}`)
+    .join(",")
+  return `${session.updated_at ?? ""}|${session.active_turn_id ?? ""}|${threads}`
 }
 
 /**

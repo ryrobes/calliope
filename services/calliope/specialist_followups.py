@@ -121,6 +121,27 @@ def claim(conn, runner_id, limit=4):
                 'provided':x['context'].get('provided')} for x in valid]
             remaining=[x for x in thread['context'][QUEUE] if x not in valid]
             round_no = int(thread['round_count']) + 1
+            import datarabbit_collab
+            if datarabbit_collab.round_refused(round_no):
+                context = dict(thread['context'])
+                context[QUEUE] = [x for x in context.get(QUEUE, []) if x.get('id') != item['id']]
+                settled = dict(item)
+                settled['steer_state'] = 'round_limit'
+                settled['error'] = datarabbit_collab.round_limit_message()
+                context.setdefault('steered_followups', []).append(settled)
+                conn.execute(
+                    "UPDATE rvbbit.calliope_specialist_threads SET context=%s::jsonb,"
+                    "updated_at=clock_timestamp() WHERE id=%s",
+                    (json.dumps(context, default=str), thread['id']),
+                )
+                continue
+            active_n = conn.execute(
+                "SELECT count(*) AS n FROM rvbbit.calliope_specialist_runs "
+                "WHERE source_session_id=%s AND status IN ('queued','running')",
+                (thread['source_session_id'],),
+            ).fetchone()['n']
+            if datarabbit_collab.active_run_refused(int(active_n or 0)):
+                continue
             conn.execute("""
                 INSERT INTO rvbbit.calliope_specialist_runs
                   (id,specialist_id,owner_email,source_session_id,source_turn_id,trigger_kind,

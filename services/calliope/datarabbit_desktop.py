@@ -43,15 +43,26 @@ DESKTOP_TOOL_NAMES = frozenset({
 })
 
 
-def is_desktop_tool(name: Any) -> bool:
-    """True for the bare tool and for Warehouse or Specialist MCP names."""
+def is_desktop_tool(name: Any, *, child_thread: bool = False) -> bool:
+    """True for the bare tool and for Warehouse or Specialist MCP names.
+
+    A delegated specialist calls the canvas tool on its own Hermes profile.
+    That wire name is ``mcp__Specialist__datarabbit_desktop`` (in
+    ``DESKTOP_TOOL_NAMES``). ``child_thread=True`` also accepts any other
+    single-token MCP server, because the child gate already proved the root
+    session. A slash in the server token is still refused.
+    """
     tool = str(name or "")
     if tool == "datarabbit_desktop":
         return True
     prefix, suffix = "mcp__", "__datarabbit_desktop"
     if tool.startswith(prefix) and tool.endswith(suffix):
         server = tool[len(prefix):-len(suffix)]
-        return server in DESKTOP_TOOL_SERVERS and "/" not in server and "\\" not in server
+        if not server or "/" in server or "\\" in server:
+            return False
+        if server in DESKTOP_TOOL_SERVERS:
+            return True
+        return bool(child_thread)
     return False
 
 DESKTOP_OPS = (
@@ -367,11 +378,19 @@ def desktop_event_from_tool(
     event: str,
     data: dict[str, Any] | None,
     seen: set[str],
+    *,
+    agent: dict[str, Any] | None = None,
+    owner_email: Any = None,
+    thread_id: Any = None,
+    run_id: Any = None,
+    child_thread: bool = False,
 ) -> dict[str, Any] | None:
     """One ``calliope.desktop_commands`` payload, or nothing.
 
     ``seen`` is the call ids already forwarded on this turn so a result that
     arrives as both ``tool.completed`` and ``tool.result_ready`` is sent once.
+    Every accepted batch carries ``agent`` (null for Callie) and ``for`` (the
+    desktop owner's email) so the dock can attribute the apply.
     """
     if str(origin_client or "") != ORIGIN_DATARABBIT:
         return None
@@ -379,7 +398,7 @@ def desktop_event_from_tool(
         return None
     payload = data or {}
     tool = str(payload.get("tool_name") or payload.get("tool") or "")
-    if not is_desktop_tool(tool):
+    if not is_desktop_tool(tool, child_thread=child_thread):
         return None
     call_id = str(payload.get("call_id") or "")[:120]
     if call_id and call_id in seen:
@@ -389,7 +408,14 @@ def desktop_event_from_tool(
         return None
     if call_id:
         seen.add(call_id)
-    return {"call_id": call_id, "commands": commands}
+    import datarabbit_collab
+    return datarabbit_collab.attribute_desktop_event(
+        {"call_id": call_id, "commands": commands},
+        agent=agent,
+        owner_email=owner_email,
+        thread_id=thread_id,
+        run_id=run_id,
+    )
 
 
 def summarize_commands(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -427,7 +453,14 @@ def instruction_block(context: dict[str, Any] | None) -> str:
         "does not run SQL, open a shell, or publish Calliope Stage surfaces. "
         "DataRabbit applies the validated commands and reports each outcome in the "
         "next turn's snapshot as apply_report. Do not claim a command succeeded "
-        "before that report says applied. This is not the Computer desktop "
+        "before that report says applied. Before a batch, call "
+        "datarabbit_desktop_context and read the latest shared desktop "
+        "(rev, blocks, apply_reports). If it says stale, read it again. "
+        "Name new blocks with your agent key as a prefix, for example "
+        "argus-weekly-anomalies. Do not modify a block another agent created "
+        "unless the human or Callie asked; create a new block instead. "
+        "Badges on blocks are advisory. There are no locks. "
+        "This is not the Computer desktop "
         "(open_desktop / desktop_exec). If datarabbit_desktop is deferred, discover "
         "it with tool_search and invoke the exact name. "
         "A capture command uses target plate:<id> or block:<name> and must be last.\n"
