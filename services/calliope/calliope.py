@@ -478,6 +478,7 @@ _KNOWN_TOOLS = {
     "archive_calliope_playbook",
     "propose_calliope_computer_action",
     "datarabbit_desktop",
+    "datarabbit_desktop_context",
 }
 _ARTIFACT_TOOLS = stage_delivery.ARTIFACT_TOOLS
 
@@ -4033,6 +4034,50 @@ BEGIN
     END IF;
 END
 $do$;
+-- Shared DataRabbit blackboard. The dock pushes the latest snapshot; child
+-- threads and mailbox turns read it. Additive so a running database picks
+-- it up at server startup without an image rebuild.
+ALTER TABLE rvbbit.calliope_turns
+    ADD COLUMN IF NOT EXISTS client_context jsonb;
+CREATE TABLE IF NOT EXISTS rvbbit.calliope_desktop_snapshots (
+    session_id uuid PRIMARY KEY REFERENCES rvbbit.calliope_sessions(id) ON DELETE CASCADE,
+    rev bigint NOT NULL DEFAULT 1,
+    captured_at timestamptz NOT NULL DEFAULT now(),
+    context jsonb NOT NULL,
+    updated_by text
+);
+CREATE TABLE IF NOT EXISTS rvbbit.calliope_desktop_apply_reports (
+    session_id uuid NOT NULL REFERENCES rvbbit.calliope_sessions(id) ON DELETE CASCADE,
+    call_id text NOT NULL,
+    report jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_id, call_id)
+);
+-- Migration 0302 allows handoff/progress/assistant/tool_*/system only.
+-- desktop_commands is written when a specialist drives the DataRabbit canvas.
+-- Published SQL stays immutable; this replaces the check on already-migrated
+-- 1.4.0 databases at server start, so the postgres image does not need a rebuild.
+DO $ddl$
+BEGIN
+    IF to_regclass('rvbbit.calliope_specialist_messages') IS NULL THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'calliope_specialist_messages_kind_check'
+          AND pg_get_constraintdef(oid) LIKE '%''desktop_commands''%'
+    ) THEN
+        ALTER TABLE rvbbit.calliope_specialist_messages
+            DROP CONSTRAINT IF EXISTS calliope_specialist_messages_kind_check;
+        ALTER TABLE rvbbit.calliope_specialist_messages
+            ADD CONSTRAINT calliope_specialist_messages_kind_check
+            CHECK (kind IN (
+                'handoff','progress','assistant','tool_started','tool_completed',
+                'tool_failed','system','desktop_commands'
+            ));
+    END IF;
+END
+$ddl$;
 -- "Fork from here": where this chat was copied from (calliope_fork.py).
 ALTER TABLE rvbbit.calliope_sessions
     ADD COLUMN IF NOT EXISTS forked_from jsonb;
@@ -27735,6 +27780,80 @@ def _notify_room_mentions(conn: Any, session: dict[str, Any], author: str, autho
             )
 
 
+def _insert_chain_limit_turn(
+    conn_factory: Callable[..., Any],
+    session_id: str,
+    owner: str,
+    author_name: str,
+    message: str,
+) -> str | None:
+    """A completed agent_message turn that does not start Hermes.
+
+    Further specialist replies for this human request stay delivered so the
+    mailbox does not retry them into another model turn.
+    """
+    import datarabbit_collab
+    note = datarabbit_collab.chain_limit_note()
+    with conn_factory() as conn:
+        with conn.transaction():
+            conn.execute(
+                "SELECT id FROM rvbbit.calliope_sessions WHERE id=%s::uuid FOR UPDATE",
+                (session_id,),
+            )
+            ordinal = conn.execute(
+                "SELECT coalesce(max(ordinal),0)+1 AS n FROM rvbbit.calliope_turns WHERE session_id=%s::uuid",
+                (session_id,),
+            ).fetchone()["n"]
+            turn_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO rvbbit.calliope_turns (id,session_id,ordinal,turn_kind,user_message,"
+                "assistant_message,status,completed_at,author_email,author_display_name) "
+                "VALUES (%s::uuid,%s::uuid,%s,'agent_message',%s,%s,'complete',now(),%s,%s)",
+                (turn_id, session_id, ordinal, message, note, owner, author_name),
+            )
+            conn.execute(
+                "UPDATE rvbbit.calliope_sessions SET updated_at=now() WHERE id=%s::uuid",
+                (session_id,),
+            )
+    return turn_id
+
+
+def _specialist_chain_depth(
+    conn_factory: Callable[..., Any],
+    messages: list[dict[str, Any]],
+) -> tuple[str, int]:
+    """(root human turn, mailbox turns already delivered) for one specialist chain."""
+    thread_ids = [str(item.get("thread_id")) for item in messages if item.get("thread_id")]
+    if not thread_ids:
+        return "", 0
+    with conn_factory() as conn:
+        root = conn.execute(
+            "SELECT root_turn_id::text AS id FROM rvbbit.calliope_specialist_threads "
+            "WHERE id = ANY(%s::uuid[]) AND root_turn_id IS NOT NULL LIMIT 1",
+            (thread_ids,),
+        ).fetchone()
+        if not root or not root.get("id"):
+            return "", 0
+        counted = conn.execute(
+            """
+            WITH RECURSIVE chain AS (
+                SELECT %s::uuid AS turn_id
+                UNION
+                SELECT m.delivered_turn_id
+                FROM chain c
+                JOIN rvbbit.calliope_specialist_runs r ON r.source_turn_id = c.turn_id
+                JOIN rvbbit.calliope_agent_messages m ON m.run_id = r.id
+                WHERE m.delivered_turn_id IS NOT NULL AND m.status = 'delivered'
+            )
+            SELECT count(*) AS n FROM chain c
+            JOIN rvbbit.calliope_turns t ON t.id = c.turn_id
+            WHERE t.turn_kind = 'agent_message'
+            """,
+            (root["id"],),
+        ).fetchone()
+    return str(root["id"]), int((counted or {}).get("n") or 0)
+
+
 def _insert_room_note(
     conn_factory: Callable[..., Any],
     session: dict[str, Any],
@@ -34657,6 +34776,91 @@ def _session_json(row: Any) -> dict[str, Any]:
     return item
 
 
+def _collaboration_model_rates(conn: Any, models: list[str]) -> dict[str, dict[str, float]]:
+    """Per-model prices from rvbbit.model_rates, then the OpenRouter snapshot."""
+    found: dict[str, dict[str, float]] = {}
+    wanted = [model for model in models if model]
+    if not wanted:
+        return found
+    try:
+        for row in conn.execute(
+            "SELECT model, input_per_mtok, output_per_mtok "
+            "FROM rvbbit.model_rates WHERE model = ANY(%s)",
+            (wanted,),
+        ).fetchall():
+            found[str(row["model"])] = {
+                "input_per_mtok": float(row["input_per_mtok"]),
+                "output_per_mtok": float(row["output_per_mtok"]),
+            }
+    except Exception:
+        pass
+    missing = [model for model in wanted if model not in found]
+    if not missing:
+        return found
+    try:
+        for row in conn.execute(
+            "SELECT model, rates FROM rvbbit.model_price_snapshots WHERE model = ANY(%s)",
+            (missing,),
+        ).fetchall():
+            rates = row.get("rates") or {}
+            if isinstance(rates, str):
+                rates = json.loads(rates)
+            if not isinstance(rates, dict):
+                continue
+            prompt = rates.get("prompt")
+            completion = rates.get("completion")
+            if prompt is None or completion is None:
+                continue
+            found[str(row["model"])] = {
+                "prompt_per_token": float(prompt),
+                "completion_per_token": float(completion),
+            }
+    except Exception:
+        pass
+    return found
+
+
+def _collaboration_readout(conn: Any, session_id: str) -> dict[str, Any]:
+    """Token and price readout for the latest human turn's specialist runs."""
+    import datarabbit_collab
+    try:
+        rows = conn.execute(
+            "SELECT t.root_turn_id::text AS root_turn_id, r.usage, r.runtime, s.specialist_key "
+            "FROM rvbbit.calliope_specialist_runs r "
+            "JOIN rvbbit.calliope_specialist_threads t ON t.id=r.thread_id "
+            "JOIN rvbbit.calliope_specialists s ON s.id=r.specialist_id "
+            "WHERE r.source_session_id=%s::uuid",
+            (session_id,),
+        ).fetchall()
+        latest = conn.execute(
+            "SELECT id::text AS id FROM rvbbit.calliope_turns "
+            "WHERE session_id=%s::uuid AND turn_kind='chat' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    except Exception:
+        return {}
+    prepared = []
+    models = []
+    for row in rows:
+        item = dict(row)
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+        runtime = item.get("runtime") if isinstance(item.get("runtime"), dict) else {}
+        item["usage"] = usage
+        item["runtime"] = runtime
+        model = datarabbit_collab.usage_model(usage, runtime)
+        item["model"] = model
+        if model:
+            models.append(model)
+        prepared.append(item)
+    rates = _collaboration_model_rates(conn, models)
+    for item in prepared:
+        quote = rates.get(item.get("model") or "") or {}
+        item.update(quote)
+    root = str(latest["id"]) if latest and latest.get("id") else ""
+    return datarabbit_collab.request_cost(prepared, root)
+
+
 def _specialist_thread_summary_json(row: Any) -> dict[str, Any]:
     item = _row_json(row)
     return {
@@ -35932,20 +36136,17 @@ def _specialist_live_snapshots(
         messages_by_run: dict[str, list[dict[str, Any]]] = {}
         for row in messages:
             resolved_run_id = str(row.get("run_id") or "")
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
             messages_by_run.setdefault(resolved_run_id, []).append({
                 "ordinal": int(row.get("ordinal") or 0),
                 "role": str(row.get("role") or "specialist"),
                 "kind": str(row.get("kind") or "progress"),
                 "body": str(row.get("body") or "")[:4_000],
-                "call_id": str((row.get("payload") or {}).get("call_id") or "")[:240]
-                if isinstance(row.get("payload"), dict) else "",
-                "plan": _hermes_todo_snapshot("todo", result=(row.get("payload") or {}).get("plan"), confirmed=True)
-                if row.get("kind") == "tool_completed" and isinstance(row.get("payload"), dict) else None,
-                "tool_name": str(
-                    (row.get("payload") or {}).get("tool_name") or ""
-                )[:240]
-                if isinstance(row.get("payload"), dict)
-                else "",
+                "call_id": str(payload.get("call_id") or "")[:240],
+                "desktop": payload if str(row.get("kind") or "") == "desktop_commands" else None,
+                "plan": _hermes_todo_snapshot("todo", result=payload.get("plan"), confirmed=True)
+                if row.get("kind") == "tool_completed" and payload else None,
+                "tool_name": str(payload.get("tool_name") or "")[:240],
                 "created_at": _now_iso(row.get("created_at")),
             })
         surfaces_by_run: dict[str, list[dict[str, Any]]] = {}
@@ -36049,6 +36250,14 @@ def _specialist_live_frames(
             frames.append(_sse("calliope.specialist", {
                 **base, "type": "plan", "ordinal": ordinal,
                 "created_at": message.get("created_at"), "plan": message["plan"],
+            }))
+        desktop = message.get("desktop") if isinstance(message.get("desktop"), dict) else None
+        if kind == "desktop_commands" and desktop and desktop.get("commands"):
+            frames.append(_sse("calliope.desktop_commands", {
+                **desktop,
+                "turn_id": str(turn_id or ""),
+                "thread_id": str(run.get("thread_id") or run_id),
+                "run_id": run_id,
             }))
         state["ordinal"] = max(int(state.get("ordinal") or 0), ordinal)
     known_surface_ids = state.setdefault("surface_ids", set())
@@ -36174,9 +36383,13 @@ def capture_server_loop(app: Any) -> Any:
 
 _PROVIDER_FAILURE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     # Order matters: the first category whose pattern matches wins.
+    # Billing is only a real credit refusal. A bare "402", "credit", "billing",
+    # or "payment" also matches token counts, credentials, and SQL column names.
     ("billing", (
-        "402", "requires more credits", "insufficient credits", "add more credits",
-        "insufficient_quota", "billing", "payment", "spending limit", "credit",
+        "http 402", "status 402", "error 402", "code: 402", "code 402",
+        "requires more credits", "insufficient credits", "insufficient credit",
+        "add more credits", "insufficient_quota", "payment required",
+        "spending limit",
     )),
     ("auth", (
         "401", "revoked", "unauthorized", "invalid api key", "api key not valid",
@@ -36201,10 +36414,15 @@ def classify_provider_failure(error_text: Any) -> str:
     reasonable; request_rejected means the payload itself is incompatible
     (e.g. Gemini refusing $defs-bearing tool results) so retrying unchanged
     will fail every time. Unknown causes return "unknown".
+
+    A 402 counts only as its own status code, not as a substring of another
+    number. Words like credit, billing, and payment are not enough on their own.
     """
     text = str(error_text or "").casefold()
     if not text.strip():
         return "unknown"
+    if re.search(r"(?<!\d)402(?!\d)", text):
+        return "billing"
     for category, needles in _PROVIDER_FAILURE_PATTERNS:
         if any(needle in text for needle in needles):
             return category
@@ -36912,6 +37130,87 @@ def _compact_turn_stream_event(frame: bytes) -> tuple[str, dict[str, Any]] | Non
             payload.pop("assistant_message", None)
             payload.pop("response_receipt", None)
     return event, payload
+
+
+def desktop_receipt_entries(
+    conn_factory: Callable[[], Any],
+    turn_id: str,
+    desktop_log: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Chip-sized canvas batches for the turn receipt, including child-thread writes.
+
+    The live log and the ledger can both hold a call. The call id keeps one.
+    """
+    import datarabbit_desktop
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    def add(item: dict[str, Any]) -> None:
+        call_id = str(item.get("call_id") or "")
+        if call_id and call_id in seen:
+            return
+        commands = item.get("commands") or []
+        if not commands:
+            return
+        if call_id:
+            seen.add(call_id)
+        entries.append({
+            "call_id": call_id,
+            "agent": item.get("agent"),
+            "for": item.get("for"),
+            "thread_id": item.get("thread_id"),
+            "run_id": item.get("run_id"),
+            "commands": datarabbit_desktop.summarize_commands(commands),
+        })
+
+    for item in desktop_log or []:
+        if isinstance(item, dict):
+            add(item)
+    for event in _turn_event_ledger(conn_factory, turn_id, limit=2_000):
+        if event.get("event_type") != "calliope.desktop_commands":
+            continue
+        payload = event.get("payload")
+        if isinstance(payload, dict):
+            add(payload)
+    return entries
+
+
+def record_desktop_commands(
+    conn_factory: Callable[[], Any],
+    turn_id: str,
+    payload: dict[str, Any],
+) -> None:
+    """Append one attributed canvas batch to the turn ledger, exactly once per call id.
+
+    The live pump and a specialist round can both write. A conflicting sequence
+    is retried. The same call id is not stored twice, so a refresh of the
+    ledger cannot invent a second apply.
+    """
+    call_id = str((payload or {}).get("call_id") or "")[:120]
+    body = json.dumps(payload or {}, default=str)
+    try:
+        with conn_factory() as conn:
+            if call_id:
+                existing = conn.execute(
+                    "SELECT 1 FROM rvbbit.calliope_turn_events "
+                    "WHERE turn_id=%s::uuid AND event_type='calliope.desktop_commands' "
+                    "AND payload->>'call_id'=%s LIMIT 1",
+                    (turn_id, call_id),
+                ).fetchone()
+                if existing:
+                    return
+            for _ in range(6):
+                inserted = conn.execute(
+                    "INSERT INTO rvbbit.calliope_turn_events (turn_id, sequence, event_type, payload) "
+                    "SELECT %s::uuid, coalesce(max(sequence),0)+1, 'calliope.desktop_commands', %s::jsonb "
+                    "FROM rvbbit.calliope_turn_events WHERE turn_id=%s::uuid "
+                    "ON CONFLICT DO NOTHING RETURNING sequence",
+                    (turn_id, body, turn_id),
+                ).fetchone()
+                if inserted:
+                    return
+    except Exception:
+        return
 
 
 def _persist_turn_stream_event(
@@ -41954,8 +42253,11 @@ def register_calliope_routes(
                         })
                     elif event in {"tool.completed", "tool.result_ready"}:
                         tool_name = str(data.get("tool_name") or "warehouse tool")
+                        import datarabbit_collab
                         desktop_payload = datarabbit_desktop.desktop_event_from_tool(
                             session.get("origin_client"), event, data, desktop_seen,
+                            agent=datarabbit_collab.session_desktop_agent(session),
+                            owner_email=session.get("owner_email"),
                         )
                         if desktop_payload:
                             desktop_payload["turn_id"] = turn_id
@@ -42061,14 +42363,9 @@ def register_calliope_routes(
                     "complete",
                     usage,
                 )
-                if desktop_log:
-                    response_receipt["desktop_commands"] = [
-                        {
-                            "call_id": item.get("call_id") or "",
-                            "commands": datarabbit_desktop.summarize_commands(item.get("commands") or []),
-                        }
-                        for item in desktop_log
-                    ]
+                desktop_entries = desktop_receipt_entries(conn_factory, turn_id, desktop_log)
+                if desktop_entries:
+                    response_receipt["desktop_commands"] = desktop_entries
                 _store_response_receipt(conn_factory, turn_id, response_receipt)
             except Exception:
                 response_receipt = {}
@@ -53398,6 +53695,10 @@ def register_calliope_routes(
             thread_rows = (
                 _specialist_thread_rows(conn, owner) if purpose == "chat" else []
             )
+            collaboration = {}
+            if purpose == "chat" and origin_client == "datarabbit":
+                for row in rows:
+                    collaboration[str(row["id"])] = _collaboration_readout(conn, str(row["id"]))
         threads_by_session: dict[str, list[dict[str, Any]]] = {}
         for thread_row in thread_rows:
             summary = _specialist_thread_summary_json(thread_row)
@@ -53408,6 +53709,8 @@ def register_calliope_routes(
             session_item["specialist_threads"] = threads_by_session.get(
                 session_item["id"], []
             )
+            if collaboration.get(session_item["id"]):
+                session_item["collaboration"] = collaboration[session_item["id"]]
             sessions.append(session_item)
         return json_response({"sessions": sessions})
 
@@ -56361,8 +56664,15 @@ def register_calliope_routes(
                 stage_citations.backfill(conn_factory, turn_items)
             except Exception as exc:
                 print(f"WARNING: stage citation backfill failed: {type(exc).__name__}: {exc}", file=os.sys.stderr)
+        session_json = _session_json(session)
+        if str(session.get("origin_client") or "") == "datarabbit":
+            try:
+                with conn_factory() as conn:
+                    session_json["collaboration"] = _collaboration_readout(conn, str(session["id"]))
+            except Exception:
+                pass
         return json_response({
-            "session": _session_json(session),
+            "session": session_json,
             "turns": turn_items,
             "presentation": await asyncio.to_thread(floor_presentations.read_thread, conn_factory, str(session["id"]), owner),
             "page": await asyncio.to_thread(calliope_pages.page_for_session, conn_factory, owner, str(session["id"])),
@@ -56397,6 +56707,105 @@ def register_calliope_routes(
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
         })
+
+    @mcp.custom_route(
+        "/api/calliope/sessions/{session_id}/desktop-context", methods=["PUT"]
+    )
+    async def put_desktop_context(request):
+        """Store the dock's latest desktop snapshot for child threads and mailbox turns."""
+        import datarabbit_desktop
+        owner, err = api_owner(request)
+        if err:
+            return err
+        session_id = _uuid(request.path_params.get("session_id"))
+        if not session_id:
+            return json_response({"error": {"code": "NOT_FOUND"}}, 404)
+        try:
+            raw_length = int(request.headers.get("content-length") or 0)
+        except (TypeError, ValueError):
+            raw_length = 0
+        if raw_length > datarabbit_desktop.MAX_CLIENT_CONTEXT_RAW:
+            return json_response({"error": {"code": "CLIENT_CONTEXT_TOO_LARGE"}}, 413)
+        try:
+            body = await request.json()
+        except Exception:
+            return json_response({"error": {"code": "BAD_CLIENT_CONTEXT"}}, 400)
+        if not isinstance(body, dict):
+            return json_response({"error": {"code": "BAD_CLIENT_CONTEXT"}}, 400)
+        snapshot = body.get("context") if "context" in body else body
+        try:
+            cleaned = datarabbit_desktop.prepare_client_context(snapshot)
+        except datarabbit_desktop.ClientContextTooLarge as exc:
+            return json_response({"error": {"code": "CLIENT_CONTEXT_TOO_LARGE", "message": str(exc)}}, 413)
+        except ValueError as exc:
+            return json_response({"error": {"code": "BAD_CLIENT_CONTEXT", "message": str(exc)}}, 400)
+        if cleaned is None:
+            return json_response({"error": {"code": "BAD_CLIENT_CONTEXT"}}, 400)
+        expected = str(request.headers.get("if-match") or "").strip()
+        try:
+            with conn_factory() as conn:
+                session = calliope_access.require_participant(conn, session_id, owner)
+                if str(session.get("origin_client") or "") != "datarabbit":
+                    return json_response({"error": {"code": "DATARABBIT_SESSION_REQUIRED"}}, 403)
+                current = conn.execute(
+                    "SELECT rev FROM rvbbit.calliope_desktop_snapshots WHERE session_id=%s::uuid",
+                    (session_id,),
+                ).fetchone()
+                current_rev = int(current["rev"]) if current else 0
+                if expected and expected != str(current_rev):
+                    return json_response({
+                        "error": {"code": "DESKTOP_CONTEXT_CONFLICT", "message": "The desktop snapshot moved."},
+                        "rev": current_rev,
+                    }, 409)
+                rev = current_rev + 1
+                conn.execute(
+                    "INSERT INTO rvbbit.calliope_desktop_snapshots "
+                    "(session_id, rev, captured_at, context, updated_by) "
+                    "VALUES (%s::uuid, %s, now(), %s::jsonb, %s) "
+                    "ON CONFLICT (session_id) DO UPDATE SET rev=EXCLUDED.rev, "
+                    "captured_at=now(), context=EXCLUDED.context, updated_by=EXCLUDED.updated_by",
+                    (session_id, rev, json.dumps(cleaned, default=str), owner),
+                )
+        except calliope_access.CalliopeAccessError as exc:
+            return access_error_response(exc)
+        return json_response({"ok": True, "rev": rev, "captured_at": datetime.now(timezone.utc).isoformat()})
+
+    @mcp.custom_route(
+        "/api/calliope/sessions/{session_id}/desktop-apply-report", methods=["POST"]
+    )
+    async def post_desktop_apply_report(request):
+        """Record how the dock applied one canvas batch, so the authoring agent can read it."""
+        owner, err = api_owner(request)
+        if err:
+            return err
+        session_id = _uuid(request.path_params.get("session_id"))
+        if not session_id:
+            return json_response({"error": {"code": "NOT_FOUND"}}, 404)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        call_id = str(body.get("call_id") or "").strip()[:120]
+        report = body.get("report")
+        if not call_id or not isinstance(report, list):
+            return json_response({"error": {"code": "BAD_APPLY_REPORT"}}, 400)
+        bounded = report[:12]
+        try:
+            with conn_factory() as conn:
+                session = calliope_access.require_participant(conn, session_id, owner)
+                if str(session.get("origin_client") or "") != "datarabbit":
+                    return json_response({"error": {"code": "DATARABBIT_SESSION_REQUIRED"}}, 403)
+                conn.execute(
+                    "INSERT INTO rvbbit.calliope_desktop_apply_reports (session_id, call_id, report) "
+                    "VALUES (%s::uuid, %s, %s::jsonb) "
+                    "ON CONFLICT (session_id, call_id) DO UPDATE SET report=EXCLUDED.report, created_at=now()",
+                    (session_id, call_id, json.dumps(bounded, default=str)),
+                )
+        except calliope_access.CalliopeAccessError as exc:
+            return access_error_response(exc)
+        return json_response({"ok": True, "call_id": call_id})
 
     @mcp.custom_route(
         "/api/calliope/specialist-threads/{thread_id}", methods=["GET"]
@@ -58153,6 +58562,11 @@ def register_calliope_routes(
                             json.dumps(route or {}, default=str),
                         ),
                     )
+                    if client_context is not None:
+                        conn.execute(
+                            "UPDATE rvbbit.calliope_turns SET client_context=%s::jsonb WHERE id=%s::uuid",
+                            (json.dumps(client_context, default=str), turn_id),
+                        )
                     conn.execute(
                         "UPDATE rvbbit.calliope_sessions SET updated_at=now() WHERE id=%s::uuid",
                         (str(session["id"]),),
@@ -58933,8 +59347,11 @@ def register_calliope_routes(
                                         tool_name = str(
                                             data.get("tool_name") or "warehouse tool"
                                         )
+                                        import datarabbit_collab
                                         desktop_payload = datarabbit_desktop.desktop_event_from_tool(
                                             session.get("origin_client"), event, data, desktop_seen,
+                                            agent=datarabbit_collab.session_desktop_agent(session),
+                                            owner_email=session.get("owner_email"),
                                         )
                                         if desktop_payload:
                                             desktop_payload["turn_id"] = turn_id
@@ -59233,16 +59650,9 @@ def register_calliope_routes(
                         "complete" if completed else "partial",
                         turn_usage,
                     )
-                    if desktop_log:
-                        response_receipt["desktop_commands"] = [
-                            {
-                                "call_id": item.get("call_id") or "",
-                                "commands": datarabbit_desktop.summarize_commands(
-                                    item.get("commands") or []
-                                ),
-                            }
-                            for item in desktop_log
-                        ]
+                    desktop_entries = desktop_receipt_entries(conn_factory, turn_id, desktop_log)
+                    if desktop_entries:
+                        response_receipt["desktop_commands"] = desktop_entries
                     if feedback_count or diagnostic_count:
                         response_receipt["visual_review"] = {
                             "checks": feedback_count,
@@ -59570,6 +59980,30 @@ def register_calliope_routes(
                 "prompt_context": ("The human cancelled a persisted question without granting approval. Acknowledge this and do not perform work that depended on the missing answers."
                     if human_answer.get("status") == "cancelled" else
                     "The human answered a persisted question. Their choices are recorded; continue with these answers.")})
+        import datarabbit_collab
+        if not human_answer and datarabbit_collab.messages_are_specialist_chain(messages):
+            try:
+                _root, woken = await asyncio.to_thread(
+                    _specialist_chain_depth, conn_factory, messages,
+                )
+            except Exception:
+                woken = 0
+            if datarabbit_collab.chain_refused(woken):
+                turn_id = await asyncio.to_thread(
+                    _insert_chain_limit_turn,
+                    conn_factory,
+                    session_id,
+                    str(principal.get("owner") or ""),
+                    ", ".join(labels)[:160] or "Agent",
+                    body["message"],
+                )
+                await asyncio.to_thread(
+                    _mark_agent_messages_delivered,
+                    conn_factory,
+                    [str(item["id"]) for item in messages if item.get("id")],
+                    turn_id,
+                )
+                return True, "", turn_id
         response = await run_turn(_DeliveredRequest(session_id, body), delivered=delivery_context)
         status = int(getattr(response, "status_code", 200) or 200)
         if status != 200:

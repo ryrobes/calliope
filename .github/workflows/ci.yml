@@ -29,6 +29,7 @@ jobs:
             scripts/release/bump-calliope-version.py
           pytest -q tests/test_capability_pack_contract.py tests/test_schema_baseline_roles.py tests/test_hindsight_memory_scope.py \
             services/calliope/test_datarabbit_desktop.py \
+            services/calliope/test_datarabbit_collab.py \
             services/calliope/test_calliope_agents.py
 
       - name: Validate hosted Compose

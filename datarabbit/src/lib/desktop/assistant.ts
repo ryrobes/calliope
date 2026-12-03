@@ -24,7 +24,7 @@ import type {
   DataPayload,
   RowInspectorPayload,
 } from "./types"
-import { boundedSelectedCells, type CalliopeToolRow, type SelectedCellSnapshot } from "./calliope-turn"
+import { boundedSelectedCells, type CalliopeToolRow, type DesktopAgentRef, type SelectedCellSnapshot, type SpecialistCardState } from "./calliope-turn"
 import type { SchemaSnapshot } from "@/lib/db/types"
 import {
   buildDesktopRuntimeGraph,
@@ -208,6 +208,9 @@ export interface AssistantApplyOptions {
   /** Replaying already-approved transcript commands is not a new model turn and
    *  may legitimately span more than the per-turn command cap. */
   historicalReplay?: boolean
+  /** Who asked for this batch. Null is Callie. Advisory provenance, not a lock. */
+  agent?: DesktopAgentRef | null
+  callId?: string
 }
 
 export const ASSISTANT_COMMAND_CAP = 12
@@ -224,6 +227,9 @@ export interface AssistantMessage {
   /** Live Calliope tool rows. Classic turns keep using TurnToolEvent strips. */
   tools?: CalliopeToolRow[]
   error?: boolean
+  agentLabel?: string
+  agentKind?: "reply" | "question" | "failed" | "note"
+  specialists?: SpecialistCardState[]
 }
 
 export interface AssistantImageAttachment {
@@ -304,6 +310,9 @@ export function buildAssistantDesktopContext(
       // hint ("this chart", "make it wider"), never a scope restriction.
       ...(w.id === focusedWindowId ? { focused: true } : {}),
     }
+    const reactive = w.kind === "data" ? (w.payload as DataPayload | undefined)?.reactive : undefined
+    if (reactive?.createdBy) base.created_by = reactive.createdBy
+    if (reactive?.lastEditedBy) base.last_edited_by = reactive.lastEditedBy
     if (w.kind === "data") {
       const payload = w.payload as DataPayload | undefined
       const block = compiled?.get(w.id)

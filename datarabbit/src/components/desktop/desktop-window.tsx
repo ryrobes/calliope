@@ -173,6 +173,23 @@ const MAX_HEIGHT = 1800
 const MIN_WORLD = -20000
 const MAX_WORLD = 20000
 
+function AgentBlockBadge({ window: w }: { window: { kind: string; payload?: unknown } }) {
+  if (w.kind !== "data" || !w.payload || typeof w.payload !== "object") return null
+  const reactive = (w.payload as {
+    reactive?: { createdBy?: { agent?: { name?: string } }; lastEditedBy?: { agent?: { name?: string } } }
+  }).reactive
+  const name = reactive?.lastEditedBy?.agent?.name || reactive?.createdBy?.agent?.name
+  if (!name) return null
+  return (
+    <span
+      className="shrink-0 rounded-full border border-main/30 px-1.5 py-px text-[9px] uppercase tracking-wide text-main/80"
+      title={`Last touched by ${name}`}
+    >
+      {name}
+    </span>
+  )
+}
+
 export function DesktopWindow({
   window: w,
   displayTitle,
@@ -760,6 +777,7 @@ export function DesktopWindow({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Icon className="h-4 w-4 shrink-0" style={{ color: chrome.icon }} />
           <h2 className="truncate text-[12px] font-semibold text-foreground">{displayTitle ?? w.title}</h2>
+          {w.kind === "data" ? <AgentBlockBadge window={w} /> : null}
         </div>
         <div
           className={cn("flex items-center gap-1", present && "hidden")}

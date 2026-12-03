@@ -17,6 +17,11 @@ import {
   transcriptNeedsServerRefresh,
 } from "../src/lib/desktop/calliope-turn.ts"
 import {
+  agentTurnLabel,
+  formatCollaborationCost,
+  selectAmbientCommands,
+} from "../src/lib/desktop/calliope-collab.ts"
+import {
   activeTurnToReattach,
   claimDesktopCall,
   closeDockWindow,
@@ -265,4 +270,107 @@ test("desktop ops match the server validator", () => {
   const serverOps = [...block[1].matchAll(/"([^"]+)"/g)].map((match) => match[1])
   assert.deepEqual(serverOps, [...DESKTOP_OPS])
   assert.equal(DESKTOP_OPS.length, 15)
+})
+
+test("a specialist frame becomes a live card and an attributed batch is kept once", () => {
+  let state = emptyTurnStreamState()
+  state = reduceTurnEvent(state, {
+    event: "calliope.specialist",
+    data: {
+      type: "started",
+      thread_id: "thread-1",
+      run_id: "run-1",
+      round: 1,
+      specialist: { key: "signal-watch", name: "Argus" },
+      status: "running",
+    },
+  })
+  state = reduceTurnEvent(state, {
+    event: "calliope.specialist",
+    data: { type: "progress", thread_id: "thread-1", run_id: "run-1", text: "checking revenue" },
+  })
+  state = reduceTurnEvent(state, {
+    event: "calliope.desktop_commands",
+    data: {
+      call_id: "argus-1",
+      agent: { key: "signal-watch", name: "Argus" },
+      for: "ada@example.com",
+      commands: [{ op: "create_block", name: "argus-weekly" }],
+    },
+  })
+  assert.equal(state.specialists.length, 1)
+  assert.equal(state.specialists[0].specialist.name, "Argus")
+  assert.equal(state.specialists[0].progress, "checking revenue")
+  assert.equal(state.commandBatches[0].agent.name, "Argus")
+  assert.equal(state.commandBatches[0].callId, "argus-1")
+  const again = reduceTurnEvent(state, {
+    event: "calliope.desktop_commands",
+    data: { call_id: "argus-1", commands: [{ op: "create_block", name: "argus-weekly" }] },
+  })
+  assert.equal(again.commandBatches.length, 1)
+  const done = reduceTurnEvent(state, {
+    event: "calliope.specialist",
+    data: {
+      type: "assistant",
+      thread_id: "thread-1",
+      run_id: "run-1",
+      text: "done",
+      specialist: { key: "signal-watch", name: "Argus" },
+    },
+  })
+  assert.equal(done.specialists[0].status, "complete")
+  assert.equal(done.specialists[0].reply, "done")
+})
+
+test("agent-initiated canvas commands apply exactly once, including across a refresh", () => {
+  const events = [
+    { sequence: 2, event_type: "assistant.completed", payload: {} },
+    {
+      sequence: 3,
+      event_type: "calliope.desktop_commands",
+      payload: {
+        call_id: "mail-1",
+        agent: { key: "signal-watch", name: "Argus" },
+        commands: [{ op: "focus_block", target: "revenue" }],
+      },
+    },
+  ]
+  const firstSight = selectAmbientCommands(events, { turnId: "t-old", afterSequence: null })
+  assert.deepEqual(firstSight.batches, [])
+  assert.equal(firstSight.nextSequence, 3)
+  const landed = selectAmbientCommands(events, { turnId: "t-new", afterSequence: 0 })
+  assert.equal(landed.batches.length, 1)
+  assert.equal(landed.batches[0].callId, "mail-1")
+  assert.equal(landed.batches[0].agent.name, "Argus")
+  const claimed = new Set(["mail-1"])
+  const refresh = selectAmbientCommands(events, {
+    turnId: "t-new",
+    afterSequence: 0,
+    claimHas: (callId) => claimed.has(callId),
+  })
+  assert.deepEqual(refresh.batches, [])
+  const later = selectAmbientCommands([
+    ...events,
+    {
+      sequence: 4,
+      event_type: "calliope.desktop_commands",
+      payload: { call_id: "mail-2", commands: [{ op: "close_block", target: "old" }] },
+    },
+  ], { turnId: "t-new", afterSequence: 3, claimHas: (callId) => claimed.has(callId) })
+  assert.deepEqual(later.batches.map((batch) => batch.callId), ["mail-2"])
+})
+
+test("agent turns are labelled and the cost readout names this request", () => {
+  assert.deepEqual(agentTurnLabel({
+    turn_kind: "agent_message",
+    user_message: "[AGENT MESSAGE — reply from Argus · thread abc]\nlooks fine\n[/AGENT MESSAGE]",
+  }), { label: "Argus replied", kind: "reply" })
+  assert.equal(agentTurnLabel({
+    turn_kind: "agent_message",
+    user_message: "[AGENT MESSAGE — question from Argus]\nwhich year?\n[/AGENT MESSAGE]",
+  }).label, "Argus asks Callie")
+  assert.equal(agentTurnLabel({ turn_kind: "chat", user_message: "hello" }), null)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: 1.25, agents: 2, cost_source: "reported", estimate: false }), /this request: 3\.0k tokens \/ \$1\.25 across 2 agents/)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: 1.25, agents: 2, estimate: true, cost_source: "estimate" }), /catalog estimate/)
+  assert.match(formatCollaborationCost({ tokens: 3000, usd: null, agents: 1, cost_source: "unavailable" }), /price unavailable/)
 })

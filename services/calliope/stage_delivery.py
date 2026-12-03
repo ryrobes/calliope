@@ -28,6 +28,9 @@ STAGE_TOOLS = frozenset({
     # DataRabbit canvas ops. Hermes only attaches tool.result_ready (with the
     # result) for names in this set; tool.completed arrives without one.
     "datarabbit_desktop",
+    # Reading the shared desktop. Same result_ready requirement as the writer:
+    # Hermes only attaches the tool result for names in this set.
+    "datarabbit_desktop_context",
     "run_business_logic", "execute_business_logic", "read_business_logic_receipt",
 })
 MEDIA_TOOLS = frozenset({

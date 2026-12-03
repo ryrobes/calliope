@@ -476,11 +476,19 @@ export interface KgSourceContext {
   sourceColumn?: string | null
 }
 
+export interface BlockAgentStamp {
+  agent: { key: string; name: string }
+  callId: string
+  at: string
+}
+
 export interface ReactiveBlockState {
   blockName: string
   sourceSql?: string
   paramSubscriptions?: DesktopParamSubscription[]
   version?: number
+  createdBy?: BlockAgentStamp
+  lastEditedBy?: BlockAgentStamp
 }
 
 export type DesktopParamOperator = "eq" | "in" | "gte" | "lte"

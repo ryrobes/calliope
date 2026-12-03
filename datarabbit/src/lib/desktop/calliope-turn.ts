@@ -5,7 +5,7 @@
  * Calliope already emits (the same names the notebook handles in calliope.js)
  * plus `calliope.desktop_commands`, which carries validated DataRabbit ops.
  *
- * No imports: the contract test loads this file under plain Node.
+ * The contract test loads this file under plain Node.
  */
 
 export const CALLIOPE_TURN_EVENTS = [
@@ -66,9 +66,97 @@ export interface CalliopeToolRow {
   detail?: string
 }
 
+export interface DesktopAgentRef {
+  key: string
+  name: string
+}
+
 export interface DesktopCommandBatch {
   callId: string
   commands: Array<Record<string, unknown>>
+  agent?: DesktopAgentRef | null
+}
+
+export interface SpecialistCardState {
+  threadId: string
+  runId: string
+  round: number
+  status: "running" | "complete" | "failed" | "cancelled" | "queued"
+  specialist: { key: string; name: string; profile?: string }
+  progress: string
+  tools: Array<{ callId: string; name: string; status: "running" | "complete" | "failed"; detail?: string }>
+  plan: unknown
+  reply: string
+}
+
+function foldSpecialist(cards: SpecialistCardState[], data: Record<string, unknown>): SpecialistCardState[] {
+  const threadId = typeof data.thread_id === "string" ? data.thread_id : ""
+  const runId = typeof data.run_id === "string" ? data.run_id : ""
+  if (!threadId && !runId) return cards
+  const type = typeof data.type === "string" ? data.type : "progress"
+  const index = cards.findIndex((card) => card.runId === runId && card.threadId === threadId)
+  const specialistIn = data.specialist && typeof data.specialist === "object"
+    ? data.specialist as Record<string, unknown>
+    : null
+  const specialist = specialistIn
+    ? {
+        key: typeof specialistIn.key === "string" ? specialistIn.key : "",
+        name: typeof specialistIn.name === "string" && specialistIn.name ? specialistIn.name : "Specialist",
+        profile: typeof specialistIn.profile === "string" ? specialistIn.profile : undefined,
+      }
+    : { key: "", name: "Specialist" }
+  const current = index >= 0 ? cards[index] : {
+    threadId,
+    runId,
+    round: typeof data.round === "number" ? data.round : 1,
+    status: "running" as const,
+    specialist,
+    progress: "",
+    tools: [],
+    plan: null,
+    reply: "",
+  }
+  const status = data.status === "complete" || data.status === "failed" || data.status === "cancelled" || data.status === "queued" || data.status === "running"
+    ? data.status
+    : type === "completed" || type === "assistant" ? "complete"
+    : type === "failed" ? "failed"
+    : current.status
+  const next: SpecialistCardState = {
+    ...current,
+    round: typeof data.round === "number" ? data.round : current.round,
+    specialist: specialistIn ? specialist : current.specialist,
+    status,
+  }
+  if (type === "progress" && typeof data.text === "string") next.progress = data.text
+  if (type === "assistant" && typeof data.text === "string") next.reply = data.text
+  if (type === "plan") next.plan = data.plan ?? null
+  if (type === "tool.started" || type === "tool.completed" || type === "tool.failed") {
+    const callId = typeof data.call_id === "string" && data.call_id ? data.call_id : `tool-${next.tools.length}`
+    const name = typeof data.tool_name === "string" && data.tool_name ? data.tool_name : "tool"
+    const toolStatus: "running" | "complete" | "failed" = type === "tool.started"
+      ? "running"
+      : type === "tool.failed" ? "failed" : "complete"
+    const tools = next.tools.slice()
+    const toolIndex = tools.findIndex((tool) => tool.callId === callId)
+    const row = { callId, name, status: toolStatus }
+    if (toolIndex < 0) tools.push(row)
+    else tools[toolIndex] = row
+    next.tools = tools
+  }
+  const copy = cards.slice()
+  if (index < 0) copy.push(next)
+  else copy[index] = next
+  return copy
+}
+
+function agentFromEvent(data: Record<string, unknown>): DesktopAgentRef | null {
+  const agent = data.agent
+  if (!agent || typeof agent !== "object" || Array.isArray(agent)) return null
+  const record = agent as Record<string, unknown>
+  const key = typeof record.key === "string" ? record.key.trim() : ""
+  if (!key) return null
+  const name = typeof record.name === "string" && record.name.trim() ? record.name.trim() : key
+  return { key, name }
 }
 
 export interface TurnStreamState {
@@ -76,6 +164,8 @@ export interface TurnStreamState {
   tools: CalliopeToolRow[]
   /** Command batches not yet handed to the dock applier. */
   commandBatches: DesktopCommandBatch[]
+  /** Live specialist cards inside this parent turn. */
+  specialists: SpecialistCardState[]
   turnId: string | null
   clientTurnId: string | null
   done: boolean
@@ -88,6 +178,7 @@ export function emptyTurnStreamState(clientTurnId: string | null = null): TurnSt
     text: "",
     tools: [],
     commandBatches: [],
+    specialists: [],
     turnId: null,
     clientTurnId,
     done: false,
@@ -255,10 +346,13 @@ export function reduceTurnEvent(state: TurnStreamState, frame: ParsedSseFrame): 
       const batch: DesktopCommandBatch = {
         callId: typeof data.call_id === "string" ? data.call_id : `batch-${state.commandBatches.length}`,
         commands,
+        agent: agentFromEvent(data),
       }
       if (state.commandBatches.some((item) => item.callId === batch.callId)) return state
       return { ...state, commandBatches: [...state.commandBatches, batch] }
     }
+    case "calliope.specialist":
+      return { ...state, specialists: foldSpecialist(state.specialists, data) }
     case "calliope.error":
     case "error":
       return {

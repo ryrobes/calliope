@@ -90,6 +90,7 @@ export function uniqueBlockName(base: string, windows: DesktopWindowState[], exc
       .filter(Boolean),
   )
   if (!used.has(root)) return root
+  // Block names are identifiers ({name} in SQL). Collisions use _2, not -2.
   for (let i = 2; i < 1000; i += 1) {
     const candidate = `${root}_${i}`
     if (!used.has(candidate)) return candidate
